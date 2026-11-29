@@ -813,23 +813,47 @@ local function ultraCount()
  end
  return total
 end
+local rebirthInput,rebirthRelease
 local function advanceRebirthScreen()
+ -- Nếu dừng giữa lúc nhấn chuột, nhả trước khi gửi lần tiếp.
+ if rebirthRelease then
+  local released=pcall(rebirthRelease)
+  if not released then return end
+  rebirthRelease=nil
+ end
  if os.clock()<(progress.nextSlide or 0) then return end
  progress.nextSlide=os.clock()+1.5
- progress.slideMethod=(progress.slideMethod or 0)%2+1
+ progress.slideMethod=(progress.slideMethod or 0)%3+1
+ local camera=workspace.CurrentCamera
+ if not camera then return end
+ local size=camera.ViewportSize
+ -- Tránh góc (0,0) thuộc CoreGui; trang thưởng nhận InputBegan ở mọi điểm.
+ local position=Vector2.new(math.max(1,size.X-24),math.max(80,size.Y-24))
+ local function click(send)
+  send(true)
+  rebirthRelease=function()send(false)end
+  task.wait(0.08)
+  rebirthRelease()
+  rebirthRelease=nil
+ end
  local ok=false
  if progress.slideMethod==1 then ok=pcall(function()
-  local manager=game:GetService("VirtualInputManager")
-  manager:SendMouseButtonEvent(0,0,0,true,game,0)
-  manager:SendMouseButtonEvent(0,0,0,false,game,0)
+  rebirthInput=rebirthInput or game:GetService("UserInputService"):CreateVirtualInput()
+  click(function(down)rebirthInput:SendMouseButton(position,Enum.UserInputType.MouseButton1,down,0)end)
  end) end
- if not ok then
-  pcall(function()
-   local user=game:GetService("VirtualUser")
-   local camera=workspace.CurrentCamera
-   if camera then user:CaptureController();user:Button1Down(Vector2.zero,camera.CFrame);user:Button1Up(Vector2.zero,camera.CFrame) end
+ if rebirthRelease then return end
+ if progress.slideMethod==2 or (progress.slideMethod==1 and not ok) then ok=pcall(function()
+  local manager=game:GetService("VirtualInputManager")
+  click(function(down)manager:SendMouseButtonEvent(position.X,position.Y,0,down,game,0)end)
+ end) end
+ if rebirthRelease then return end
+ if not ok then pcall(function()
+  local user=game:GetService("VirtualUser")
+  user:CaptureController()
+  click(function(down)
+   if down then user:Button1Down(position,camera.CFrame) else user:Button1Up(position,camera.CFrame) end
   end)
- end
+ end) end
 end
 local function progressionStep()
  local data=save.Get()
@@ -947,6 +971,7 @@ function features.IsEnabled()return enabledRank end
 function features.Stop()
  autoRebirth=false
  if progressionJob then pcall(task.cancel,progressionJob);progressionJob=nil end
+ if rebirthRelease then pcall(rebirthRelease);rebirthRelease=nil end
  features.AutoRank.duy(false,sharedQuestFeatures)
  rankController.Stop()
  features.RankAutoClaimReward.duy(false)
