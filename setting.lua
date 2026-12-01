@@ -1,5 +1,5 @@
 -- DUY_DUY_SETTINGS_V1
--- Repo duyvip209/rank: local setting2.lua -> GitHub setting.lua.
+-- Repo duyvip453/rank: local setting2.lua -> GitHub setting.lua.
 -- FARM / AUTOMATIC / MAIL / WEBHOOK / OPTIMIZE: logic nền đóng gói độc lập.
 -- Defaults / SetRankMode / Configure / Stop đặt cuối; anti-AFK luôn bật khi Configure.
 -- Chức năng nền độc lập; không tải mã từ tài khoản khác.
@@ -2414,6 +2414,16 @@ function api.Configure(config,gui)
  local super=all.OptimizeSuper
  local original=super.duy
  super.duy=function(on,shared) original(on,shared);suppressGameUI(on) end
+ if config.mode=="normal" then
+  for id,feature in pairs(all) do
+   if type(id)=="string" and id:match("^Optimize") and type(feature)=="table" and type(feature.duy)=="function" then
+    local disable=feature.duy
+    feature.duy=function(_,shared)return disable(false,shared)end
+   end
+  end
+ end
+ -- Nội bộ: rank.lua điều phối các worker phụ thuộc AutoRank, UI chỉ nối control.
+ all.RankBackground={duy=function(on)api.SetRankMode(on)end}
  startAntiAfk()
  return all
 end
