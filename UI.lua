@@ -1,4 +1,4 @@
--- duyvip209/rank: local UI2.lua -> GitHub UI.lua.
+-- duyvip453/rank: local UI2.lua -> GitHub UI.lua.
 -- Launcher: getgenv().DuyDuyRankConfig = {toggles={AutoRank=true}}
 -- Sau khi nạp: getgenv().DuyDuyRankUI:Set("AutoRank",true/false)
 -- Config độc lập: duy duy rank/<UserId>/duy duy rank.json.
@@ -14,13 +14,18 @@
 -- ============================================================================
 -- [UI-00] KHỞI CHẠY / NHẬN CẤU HÌNH NGOÀI
 local state = ...
+-- Chọn từ launcher bằng mode = "normal" hoặc "kaitun".
+local DEFAULT_MODE = "kaitun"
 local scriptStartedAt = os.clock()
 local env = getgenv()
 local launchConfig = env.DuyDuyRankConfig or env.DuyDuyConfig
 env.DuyDuyRankConfig = nil
 env.DuyDuyConfig = nil
 if type(launchConfig)~="table" then launchConfig = {} end
-local RAW_BASE = "https://raw.githubusercontent.com/duyvip209/rank/main/"
+local playMode=tostring(launchConfig.mode or DEFAULT_MODE):lower()
+assert(playMode=="normal" or playMode=="kaitun","mode must be normal or kaitun")
+launchConfig.mode=playMode
+local RAW_BASE = "https://raw.githubusercontent.com/duyvip453/rank/main/"
 local moduleReload="?reload="..tostring(os.time())
 
 -- 1. REGISTRY: ui_controls.lua đóng gói nguyên nguồn, không tải registry ngoài.
@@ -198,21 +203,31 @@ local function writeConfig(values)
     if not ok then warn("[Duy Duy] Cannot write config file.") end
     return ok
 end
-local previous = env.DuyDuyRankController
-if previous and previous.Stop then previous.Stop() end
--- [UI-03] MODULE LOADER — tải/kiểm tra rank.lua của209
-local function normalizeModuleSource(source)
-    if type(source)~="string" then return source end
-    return (source:gsub("^"..string.char(239,187,191),""):gsub("^%s+",""))
+-- [UI-03] LOAD MODULES — chỉ tải/biên dịch file, không kiểm marker/phiên bản.
+-- Tải đủ hai module trước khi dừng phiên cũ hoặc khởi tạo chức năng mới.
+local function loadModule(name,providedSource)
+    local source=providedSource
+    if source==nil then
+        local ok,value=pcall(game.HttpGet,game,RAW_BASE..name..moduleReload)
+        if not ok then error("Cannot download "..name.."; previous session was left running",0) end
+        source=value
+    end
+    if type(source)~="string" then error(name.." did not return source text",0) end
+    source=source:gsub("^"..string.char(239,187,191),""):gsub("^%s+","")
+    if source=="" or source:match("^404") or source:match("^<") then
+        error("Cannot load "..name..": empty file or HTTP error page",0)
+    end
+    local chunk,problem=loadstring(source,"@duyvip453/rank/"..name)
+    if not chunk then error(name..": "..tostring(problem),0) end
+    return chunk
 end
-local rankSource=normalizeModuleSource(state and state.rankSource or game:HttpGet(RAW_BASE.."rank.lua"..moduleReload))
-assert(type(rankSource)=="string" and rankSource:find("%S") and not rankSource:match("^404") and not rankSource:match("^<"),
-    "Cannot download rank.lua; upload rank2.lua as rank.lua in this repository")
-local rankChunk,compileProblem=loadstring(rankSource,"@duyvip209/rank/rank.lua")
-assert(rankChunk,compileProblem)
-local features=rankChunk(scriptStartedAt)
+local featureChunk=loadModule("rank.lua",state and state.rankSource)
+local settingChunk=loadModule("setting.lua",state and state.settingSource)
+local previous=env.DuyDuyRankController
+if previous and previous.Stop then previous.Stop() end
+local features=featureChunk(scriptStartedAt)
 assert(type(features)=="table" and type(features.Stop)=="function" and features.AutoRank
-    and features.RankStatistics and features.Statistics,"Invalid rank.lua module")
+    and features.RankStatistics and features.Statistics,"rank.lua must return rank features and statistics")
 local savedControls=loadConfig()
 local function oppositeModeControl(id)
     return type(id)=="string" and id:match("^EventStore")~=nil
@@ -232,6 +247,37 @@ gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 local controller = {gui=gui,registry=registry,configPath=configPath,stopped=false}
 local settings
 local rankFeatures=features
+
+
+-- [UI-BACKGROUND] Khởi tạo setting và đăng ký nền; không chứa nút hay xử lý quest.
+local function configureBackground(registerBackground)
+    settings=settingChunk()
+    assert(type(settings)=="table" and type(settings.Configure)=="function"
+     and type(settings.Stop)=="function" and type(settings.Defaults)=="table",
+     "setting.lua must return Configure, Stop and Defaults")
+    local background=settings.Configure(launchConfig,gui)
+    -- Adapter cho setting rank cũ; bản mới trả RankBackground trực tiếp.
+    if not background.RankBackground and type(settings.SetRankMode)=="function" then
+        background.RankBackground={duy=settings.SetRankMode}
+    end
+    if not background.RankBackground then
+        warn("[Duy Duy / Rank] This settings module has no rank background lifecycle; update setting.lua if slot/area workers are missing")
+    end
+    -- Tương thích rank.lua cũ: nối lifecycle một lần, không bắt buộc số phiên bản.
+    if background.RankBackground and not features.AutoRank.managesBackground then
+        local original=features.AutoRank.duy
+        features.AutoRank.duy=function(on,shared)
+            background.RankBackground.duy(on==true,shared)
+            return original(on,shared)
+        end
+    end
+    for id,feature in pairs(background) do features[id]=feature end
+    for id in pairs(settings.Defaults) do
+     features[id]=assert(background[id],"Missing background feature: "..id)
+     registerBackground(id,features[id])
+    end
+    rankFeatures.RankStatistics.Configure(launchConfig.rankTarget)
+end
 
 local function cancelSave()
     if saveJob then pcall(task.cancel,saveJob); saveJob=nil end
@@ -505,6 +551,29 @@ local function resize()
 end
 connections[#connections+1] = surface:GetPropertyChangedSignal("AbsoluteSize"):Connect(resize)
 
+-- [UI-VISIBILITY] Normal: ẩn bảng và mở lại bằng nút nhỏ trên hotbar.
+if playMode=="normal" then
+    local hideButton=button(panel,redTemplate,"HideUI","−",674,8,48,38)
+    local showButton=button(surface,greenTemplate,"ShowUI","Rank",0,0,64,38)
+    showButton.AnchorPoint=Vector2.new(0.5,1)
+    showButton.Position=UDim2.new(0.5,0,1,-112)
+    showButton.Visible=false
+    local function setVisible(visible)
+        panel.Visible=visible
+        if shadow then shadow.Visible=visible end
+        showButton.Visible=not visible
+    end
+    for id,callback in pairs({
+        HideUI=function()setVisible(false)end,
+        ShowUI=function()setVisible(true)end,
+    }) do
+        registry:Register(id,"button",{},callback,{name=id,tab="Window"})
+        registered[#registered+1]=id
+    end
+    connections[#connections+1]=hideButton.Activated:Connect(function()registry:Press("HideUI")end)
+    connections[#connections+1]=showButton.Activated:Connect(function()registry:Press("ShowUI")end)
+end
+
 -- Tiêu đề và SideIcon giống Inventory: nổi trực tiếp trên mép, không có nền badge.
 -- [UI-08] BRAND — ảnh pet, khoảng cách và chữ Admin Command
 local badge = group(panel,"Brand",8,-31,350,64)
@@ -569,6 +638,8 @@ for index=1,2 do
         label.AutomaticSize=Enum.AutomaticSize.Y
         label.TextScaled=false
         label.TextSize=20
+        -- Quest dài dùng chữ nhỏ hơn, vẫn xuống dòng và tự giãn để không mất nội dung.
+        if index==2 and ((row>=3 and row<=6) or row==10) then label.TextSize=16 end
         if index==2 and row==9 then
             label.AutomaticSize=Enum.AutomaticSize.None
             label.Size=UDim2.new(1,0,0,28)
@@ -832,7 +903,6 @@ local function createToggle(id,caption)
         gradientFrom(value and greenTemplate or redTemplate,controlButton)
     end
     registry:Register(id,"toggle",control,function(on)
-        if id=="AutoRank" then settings.SetRankMode(on) end
         feature.duy(on,features)
     end,
         {name=caption,tab="Functions"})
@@ -914,9 +984,19 @@ local function finish()
             end
         end
         if launchConfig.mastery99~=nil then merged.RankMastery99=launchConfig.mastery99 end
+        if playMode=="normal" then
+            for id,kind in pairs(known) do
+                if kind=="toggle" and (settings.Defaults[id]==nil or id:match("^Optimize")) then
+                    merged[id]=false
+                end
+            end
+        end
         registry:Apply(merged)
         local actions={}
         for _,action in ipairs(launchConfig.actions or {}) do
+            local id=type(action)=="table" and action.set
+            if playMode=="normal" and id and known[id]=="toggle"
+                and (settings.Defaults[id]==nil or id:match("^Optimize")) then continue end
             if type(action)~="table" or (action.set or action.press)~="AutoFarm" and (action.set or action.press)~="CloseUI" and not oppositeModeControl(action.set or action.press) then
                 actions[#actions+1]=action
             end
@@ -938,25 +1018,7 @@ end
 -- ============================================================================
 -- [UI-15] EDIT HERE: KHAI BÁO NÚT — logic cùng tên đặt trong rank2.lua
 -- BACKGROUND: không có nút; tải độc lập từ repo này.
-local settingSource=state and state.settingSource or game:HttpGet(RAW_BASE.."setting.lua"..moduleReload)
-settingSource=normalizeModuleSource(settingSource)
-assert(type(settingSource)=="string" and settingSource:find("%S"),"setting.lua is empty")
-assert(not settingSource:match("^404") and not settingSource:match("^<"),
- "Cannot download setting.lua: GitHub returned an error page")
-local settingChunk,settingProblem=loadstring(settingSource,"@duyvip209/rank/setting.lua")
-assert(settingChunk,settingProblem)
-settings=settingChunk()
-assert(type(settings)=="table" and type(settings.Configure)=="function"
- and type(settings.Stop)=="function" and type(settings.Defaults)=="table",
- "setting.lua must return Configure, Stop and Defaults")
-assert(type(settings.SetRankMode)=="function","Update setting.lua from setting2.lua: SetRankMode is required")
-local background=settings.Configure(launchConfig,gui)
-for id,feature in pairs(background) do features[id]=feature end
-for id in pairs(settings.Defaults) do
- features[id]=assert(background[id],"Missing background feature: "..id)
- registerBackground(id,features[id])
-end
-rankFeatures.RankStatistics.Configure(launchConfig.rankTarget)
+configureBackground(registerBackground)
 -- ==================== RANK CONTROLS ====================
 -- Add controls here; all callbacks use the registry for UI/launcher/autosave.
 createToggle("AutoRank","Auto Rank")
