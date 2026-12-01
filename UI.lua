@@ -402,7 +402,7 @@ if dividerTemplate and not dividerTemplate:IsA("GuiObject") then dividerTemplate
 local surface = Instance.new("Frame")
 surface.Name = "Viewport"
 surface.Size = UDim2.fromScale(1,1)
-surface.BackgroundTransparency = 0
+surface.BackgroundTransparency = playMode=="normal" and 1 or 0
 surface.BackgroundColor3 = Color3.new(1,1,1)
 surface.Parent = gui
 
