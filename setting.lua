@@ -1634,6 +1634,7 @@ if session.renderDisabled == nil then session.renderDisabled = false end
 local controller = {active=true, session=session, renderError=false, refreshEvent=false}
 local connections = {}
 local queue, pending = {}, setmetatable({}, {__mode="k"})
+local scanStack = {}
 local first, last = 1, 0
 local processing = false
 local syncItemPopups
@@ -2133,12 +2134,32 @@ local function anyVisual()
     return states.super or states.objects or states.lootBoxes
 end
 
-local function enqueue(instance, walk)
-    local existing = pending[instance]
-    if existing then existing.walk = existing.walk or walk; return end
+local function enqueue(instance)
+    if pending[instance] then return end
     last += 1
-    local item = {instance=instance, walk=walk}
-    pending[instance], queue[last] = item, item
+    pending[instance], queue[last] = true, instance
+end
+
+local function nextQueuedVisual()
+    if first>last then return nil end
+    local instance=queue[first]
+    queue[first]=nil
+    pending[instance]=nil
+    first+=1
+    if first>last then first,last=1,0 end
+    return instance
+end
+
+-- Duyệt theo nhánh, chỉ giữ các danh sách con ở những tầng đang đi qua.
+-- Vật thể đi qua trong lượt đầu không cần bản ghi riêng trong hàng đợi.
+local function nextScanVisual()
+    while #scanStack>0 do
+        local children=scanStack[#scanStack]
+        local instance=table.remove(children)
+        if #children==0 then table.remove(scanStack) end
+        if instance then return instance end
+    end
+    return nil
 end
 
 local visualClasses={}
@@ -2172,12 +2193,14 @@ local function refreshEventVisuals()
     if feature and type(feature.refresh) == "function" then feature.refresh() end
 end
 
-local function processVisualEntry(entry)
-    local object=entry.instance
+local function processVisualEntry(object, walk)
+    if walk and object~=workspace and object~=lighting
+        and not object:IsDescendantOf(workspace) and not object:IsDescendantOf(lighting) then return end
     if object.Parent then
         local parked=processOne(object)
-        if entry.walk and not parked then
-            for _,child in ipairs(object:GetChildren()) do enqueue(child,true) end
+        if walk and not parked then
+            local children=object:GetChildren()
+            if #children>0 then scanStack[#scanStack+1]=children end
         end
     elseif originals[object] then
         applyProperties(object,noVisualChanges)
@@ -2189,23 +2212,25 @@ local function startProcessing()
     processing = true
     task.defer(function()
         local lastError
-        while controller.active and first <= last do
+        while controller.active and (first<=last or #scanStack>0) do
             local deadline = os.clock()+0.00075
-            for _=1,64 do
-                if first>last or os.clock()>=deadline then break end
-                local entry=queue[first]
-                queue[first]=nil
-                first+=1
-                pending[entry.instance]=nil
-                local ok, problem=pcall(processVisualEntry,entry)
+            for step=1,64 do
+                if os.clock()>=deadline then break end
+                -- Dành lượt định kỳ cho thay đổi mới trong khi quét cảnh ban đầu.
+                local object,walk
+                if step%4==1 then object=nextQueuedVisual() end
+                if not object then object=nextScanVisual();walk=object~=nil end
+                if not object then object=nextQueuedVisual() end
+                if not object then break end
+                local ok, problem=pcall(processVisualEntry,object,walk)
                 if not ok and tostring(problem)~=lastError then
                     lastError=tostring(problem)
                     warn("[Optimize] " .. lastError)
                 end
             end
-            if first<=last then runService.Heartbeat:Wait() end
+            if first<=last or #scanStack>0 then runService.Heartbeat:Wait() end
         end
-        table.clear(queue);table.clear(pending)
+        table.clear(queue);table.clear(pending);table.clear(scanStack)
         first,last,processing=1,0,false
         if controller.active and controller.refreshEvent and not states.super then
             controller.refreshEvent = false
@@ -2228,7 +2253,7 @@ local function watchRoots()
             if not controller.active or not anyVisual() then return end
             if not originals[instance] and not hasVisualProperties(instance)
                 and not (states.super and isExteriorRoot(instance)) then return end
-            enqueue(instance,false)
+            enqueue(instance)
             startProcessing()
         end)
     end
@@ -2243,12 +2268,13 @@ end
 
 -- Chỉ quét khi đổi trạng thái; xử lý theo lô, không quét lại toàn map mỗi frame.
 local function refreshVisuals()
+    table.clear(scanStack)
     if anyVisual() then
         watchRoots()
-        for _,root in ipairs(visualRoots) do enqueue(root,true) end
+        scanStack[1]=table.clone(visualRoots)
     else
         disconnectWatches()
-        for instance in pairs(originals) do enqueue(instance,false) end
+        for instance in pairs(originals) do enqueue(instance) end
     end
     applyGlobalSettings()
     startProcessing()
@@ -2409,7 +2435,7 @@ controller.stop=function()
     for object in pairs(objectBoxes) do removeObjectBox(object) end
     for instance in pairs(originals) do applyProperties(instance,{}) end
     refreshEventVisuals()
-    table.clear(queue);table.clear(pending)
+    table.clear(queue);table.clear(pending);table.clear(scanStack)
     first,last=1,0
     requestRendering("super",false)
     syncItemPopups()
