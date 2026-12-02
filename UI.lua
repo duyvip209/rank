@@ -870,13 +870,19 @@ local function startStatistics()
         else lastErrors[key]=nil end
     end
     statsJob=task.defer(function()
+        local nextInventory=0
         while not controller.stopped do
+            local optimize=getgenv().DuyDuyRankOptimize
+            local lean=optimize and optimize.active and optimize.states.super
             if gui.Enabled then
                 update("Rank",rankFeatures.RankStatistics.Read,renderRankInfo)
                 update("Info1",statistics.ReadInfo1,renderInfo1)
-                update("Inventory",statistics.ReadInventory,renderInventory)
+                if os.clock()>=nextInventory then
+                    update("Inventory",statistics.ReadInventory,renderInventory)
+                    nextInventory=os.clock()+(lean and 5 or 1)
+                end
             end
-            task.wait(1)
+            task.wait(gui.Enabled and (lean and 2 or 1) or 5)
         end
     end)
 end
