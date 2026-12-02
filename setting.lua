@@ -2544,7 +2544,36 @@ local hidden=setmetatable({},{__mode="k"})
 local uiConnections={}
 local uiAddedConnection
 local protectedGui
+-- [RANK-CORE-UI] Ẩn thanh Roblox bằng API, không Destroy CoreGui/CoreScripts.
+-- Nút Menu trên bảng riêng gọi restoreCoreUI(true), luôn có đường mở lại menu.
+local coreStates={}
+local topbarState
+local function restoreCoreUI(reveal)
+ local starter=game:GetService("StarterGui")
+ for kind,enabled in pairs(coreStates) do pcall(function()starter:SetCoreGuiEnabled(kind,enabled)end) end
+ table.clear(coreStates)
+ if topbarState~=nil then pcall(function()starter:SetCore("TopbarEnabled",topbarState)end);topbarState=nil end
+ if reveal then pcall(function()starter:SetCore("TopbarEnabled",true)end) end
+end
+local function suppressCoreUI()
+ local starter=game:GetService("StarterGui")
+ for _,kind in ipairs({Enum.CoreGuiType.Chat,Enum.CoreGuiType.PlayerList,Enum.CoreGuiType.Backpack,
+  Enum.CoreGuiType.Health,Enum.CoreGuiType.EmotesMenu}) do
+  local ok,enabled=pcall(function()return starter:GetCoreGuiEnabled(kind)end)
+  if ok then
+   coreStates[kind]=enabled
+   pcall(function()starter:SetCoreGuiEnabled(kind,false)end)
+  end
+ end
+ local ok,value=pcall(function()return starter:GetCore("TopbarEnabled")end)
+ if ok and type(value)=="boolean" and protectedGui
+  and protectedGui:GetAttribute("DuyDuyRobloxMenuRecovery")==true then
+  topbarState=value
+  pcall(function()starter:SetCore("TopbarEnabled",false)end)
+ end
+end
 local function restoreGameUI()
+ restoreCoreUI()
  if uiAddedConnection then uiAddedConnection:Disconnect();uiAddedConnection=nil end
  for _,record in pairs(uiConnections) do record.enabled:Disconnect();record.destroying:Disconnect() end
  table.clear(uiConnections)
@@ -2554,6 +2583,7 @@ end
 local function suppressGameUI(on)
  restoreGameUI()
  if not on then return end
+ suppressCoreUI()
  local pg=game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
  local function hide(gui)
   if gui==protectedGui or not gui:IsA("ScreenGui") or hidden[gui]~=nil then return end
@@ -2612,6 +2642,7 @@ function api.Configure(config,gui)
  all.RankWebhookEnabled.setUrl(rankWebhook.url or "")
  all.RankWebhookEnabled.setTarget(rankWebhook.target or rankWebhook.targetRank)
  local super=all.OptimizeSuper
+ super.restoreCoreUI=function()restoreCoreUI(true)end
  local original=super.duy
  super.duy=function(on,shared) original(on,shared);suppressGameUI(on) end
  if config.mode=="normal" then
