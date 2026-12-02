@@ -1652,6 +1652,8 @@ local states = {
 }
 local originals = setmetatable({}, { __mode = "k" })
 local applied = setmetatable({}, { __mode = "k" })
+local watchedEffects = setmetatable({}, { __mode = "k" })
+local effectGuards = {}
 -- Theo dõi khối thay thế của từng vật thể trong zone.
 local objectBoxes = {}
 local damageConnection
@@ -1900,6 +1902,28 @@ local function setLocalHidden(instance, hidden)
     applyProperties(instance, desired)
 end
 
+local function removeEffectGuard(instance)
+    local guard=effectGuards[instance]
+    if not guard then return end
+    effectGuards[instance]=nil
+    guard.changed:Disconnect()
+    guard.destroyed:Disconnect()
+end
+
+local function guardReactivatedEffect(instance)
+    if not effectGuards[instance] then
+        local guard={}
+        effectGuards[instance]=guard
+        guard.changed=instance:GetPropertyChangedSignal("Enabled"):Connect(function()
+            if controller.active and states.super and instance.Enabled then
+                setLocalHidden(instance,true)
+            end
+        end)
+        guard.destroyed=instance.Destroying:Connect(function()removeEffectGuard(instance)end)
+    end
+    setLocalHidden(instance,true)
+end
+
 -- Nhận diện các instance thuộc nhóm hiệu ứng hiển thị.
 local function isWorldEffect(instance)
     return instance:IsA("BillboardGui") or instance:IsA("SurfaceGui")
@@ -1962,6 +1986,11 @@ local protectedGeometryNames = {
     "machine","orb","sign","ground","floor","wall","collision","limit","pad",
 }
 local function isExteriorRoot(instance)
+    local parent=instance.Parent
+    if parent and parent.Name=="__THINGS" and parent.Parent==workspace
+        and (instance.Name=="Ornaments" or instance.Name=="ShinyRelics") then
+        return instance:IsA("Model") or instance:IsA("Folder")
+    end
     if instance.Parent~=workspace or not (instance:IsA("Model") or instance:IsA("Folder")) then return false end
     local name=instance.Name
     -- Cảnh ngoài map; không cất MapN, zone, nhân vật hoặc __THINGS.
@@ -2051,8 +2080,10 @@ local function suspendCosmeticCallbacks()
 end
 local function stopDeepOptimize()
     if deepJob then pcall(task.cancel,deepJob);deepJob=nil end
+    for instance in pairs(effectGuards) do removeEffectGuard(instance) end
     restoreCallbacks()
     restoreGeometry()
+    table.clear(watchedEffects)
     if nativeVariables then applyProperties(nativeVariables,{}) end
     deepMetrics.nativePotato=false
 end
@@ -2071,6 +2102,16 @@ local function startDeepOptimize()
                 deepMetrics.nativePotato=nativeVariables.PotatoMode==true
             end
             suspendCosmeticCallbacks()
+            -- Một số bộ dựng cảnh bật lại emitter cũ sau lượt quét ban đầu.
+            -- Kiểm tra theo nhịp chậm, không tạo listener cho từng hiệu ứng.
+            for instance in pairs(watchedEffects) do
+                if not instance:IsDescendantOf(workspace) and not instance:IsDescendantOf(lighting) then
+                    watchedEffects[instance]=nil
+                else
+                    local ok,value=readProperty(instance,"Enabled")
+                    if ok and value==true then guardReactivatedEffect(instance) end
+                end
+            end
             -- Không giữ geometry của world cũ sau khi map đã được dỡ.
             for instance,parent in pairs(parkedGeometry) do
                 if parent~=workspace and not parent:IsDescendantOf(workspace) then
@@ -2184,6 +2225,10 @@ local function processOne(instance)
         if object then ensureObjectBox(object) end
     end
     setLocalHidden(instance, shouldHide(instance))
+    if states.super and isWorldEffect(instance) then
+        local ok=readProperty(instance,"Enabled")
+        if ok then watchedEffects[instance]=true end
+    end
     return false
 end
 
@@ -2258,6 +2303,8 @@ local function watchRoots()
         end)
     end
     connections[#connections+1]=workspace.DescendantRemoving:Connect(function(instance)
+        removeEffectGuard(instance)
+        watchedEffects[instance]=nil
         if objectBoxes[instance] then removeObjectBox(instance) end
         if originals[instance] then
             -- Trả thuộc tính ngay khi object rời scope, không giữ object đã bị game dọn.
