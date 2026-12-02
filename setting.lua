@@ -1641,10 +1641,15 @@ local syncItemPopups
 local deepJob
 local nativeVariables
 local parkedGeometry = {}
+-- Kho cảnh nằm ngoài DataModel: một nơi quản lý các nhánh đã tách và phục hồi.
+local sceneVault = Instance.new("Folder")
+sceneVault.Name = "DuyDuyRankSceneVault"
+local sceneInstancing = require(game:GetService("ReplicatedStorage").Library.Client.InstancingCmds)
+local sceneEnterConnection
 local suspendedCallbacks = {}
 local deepMetrics = {parked=0, suspended=0}
 
--- Không thay cây dữ liệu farm/map. Super còn tạm cất geometry trang trí an toàn.
+-- Giữ cây dữ liệu và vùng tương tác; tách cảnh khỏi Workspace khi Super bật.
 local states = {
     lootBoxes = false,
     objects = false,
@@ -1688,10 +1693,8 @@ end
 
 -- Nhận diện nhân vật của người chơi khác.
 local function isOtherCharacter(instance)
-    local current = instance
-    while current and current.Parent ~= workspace do current = current.Parent end
-    if not current or not current:IsA("Model") then return false end
-    local player = players:GetPlayerFromCharacter(current)
+    if instance.Parent~=workspace or not instance:IsA("Model") then return false end
+    local player = players:GetPlayerFromCharacter(instance)
     return player ~= nil and player ~= localPlayer
 end
 
@@ -1978,8 +1981,29 @@ local function shouldHide(instance)
         or ((states.lootBoxes or states.super) and isWorldEffect(instance))
 end
 
--- [RANK-SUPER-SCENE] Chỉ cất part trang trí lá, không collision/constraint/interaction.
--- Giữ nguyên __THINGS, breakables, trứng, marker, sàn và các truy vấn MapCmds.
+-- [RANK-SUPER-SCENE] Danh sách phụ thuộc tập trung, đối chiếu native v640.
+-- MapCmds raycast INTERACT.BREAK_ZONES + __FAKE_GROUND; MapUtil/WorldsUtil
+-- còn tra MapN/zone trực tiếp. Giữ nguyên các đường đó, không chuyển cả MapN.
+-- Native Potato Mode cũng giữ các nhánh sau khi cất cảnh của zone xa.
+local requiredZoneBranches = {INTERACT=true, PERSISTENT=true, SPAWNS=true, PARTS=true, PARTS_LOD=true}
+local requiredSceneryChildren = {Ground=true, GROUND=true, TradingPlazaPortal=true}
+local function isMapZone(instance)
+    local root=instance and instance.Parent
+    return root~=nil and root.Parent==workspace and root.Name:match("^Map%d*$")~=nil
+end
+local function isRankSceneryRoot(instance)
+    local parent=instance.Parent
+    if not parent then return false end
+    if isMapZone(parent) then return not requiredZoneBranches[instance.Name] end
+    if (parent.Name=="PARTS" or parent.Name=="PARTS_LOD") and isMapZone(parent.Parent) then
+        return not requiredSceneryChildren[instance.Name]
+    end
+    -- Rank map thường không dùng mô hình nhà event. Giữ folder Plots cho native lookup.
+    if parent.Name=="Plots" and parent.Parent==workspace:FindFirstChild("__THINGS") then
+        return sceneInstancing.GetInstanceID()==nil and (instance:IsA("Model") or instance:IsA("Folder"))
+    end
+    return false
+end
 local protectedGeometryNames = {
     "zone","spawn","tele","bound","trigger","portal","egg","gate","break",
     "chest","dotted","marker","landing","center","prompt","interact","merchant",
@@ -1999,7 +2023,7 @@ local function isExteriorRoot(instance)
         or name=="PSX Hall" or name=="PSX Portal"
 end
 local function canParkGeometry(instance)
-    if states.super and isExteriorRoot(instance) then return true end
+    if states.super and (isExteriorRoot(instance) or isRankSceneryRoot(instance) or isOtherCharacter(instance)) then return true end
     if not states.super or not instance:IsA("BasePart") or not instance.Anchored
         or instance.CanCollide or #instance:GetChildren()>0 or not isMapGeometry(instance) then return false end
     local node=instance
@@ -2018,25 +2042,39 @@ end
 local function parkGeometry(instance)
     if not canParkGeometry(instance) then return false end
     local parent=instance.Parent
-    local ok=pcall(function()instance.Parent=nil end)
-    if ok and instance.Parent==nil then
+    local ok=pcall(function()instance.Parent=sceneVault end)
+    if ok and instance.Parent==sceneVault then
         parkedGeometry[instance]=parent
         deepMetrics.parked+=1
         return true
     end
     return false
 end
-local function restoreGeometry()
+local function hasLiveSceneParent(parent)
+    -- Một nhánh cha cũng có thể đã được cất. Lần theo parent gốc thay vì
+    -- hiểu nhầm mọi parent ngoài Workspace là world đã unload.
+    local current=parent
+    while current and current~=sceneVault do
+        if current==workspace or current:IsDescendantOf(workspace) then return true end
+        current=parkedGeometry[current] or current.Parent
+    end
+    return false
+end
+local function restoreGeometry(plotsOnly)
     for instance,parent in pairs(parkedGeometry) do
+        if plotsOnly and parent.Name~="Plots" then continue end
         -- Map/world cũ đã unload: không dựng lại geometry của world đó.
-        if instance.Parent==nil then
-            if parent==workspace or parent:IsDescendantOf(workspace) then
+        if instance.Parent==sceneVault then
+            if hasLiveSceneParent(parent) then
                 pcall(function()instance.Parent=parent end)
             else pcall(function()instance:Destroy()end) end
         end
         parkedGeometry[instance]=nil
     end
-    deepMetrics.parked=0
+    if plotsOnly then
+        local count=0;for _ in pairs(parkedGeometry) do count+=1 end
+        deepMetrics.parked=count
+    else deepMetrics.parked=0 end
 end
 
 -- [RANK-SUPER-CALLBACKS] Danh sách callback chỉ hiển thị; không tắt cả LocalScript.
@@ -2080,6 +2118,7 @@ local function suspendCosmeticCallbacks()
 end
 local function stopDeepOptimize()
     if deepJob then pcall(task.cancel,deepJob);deepJob=nil end
+    if sceneEnterConnection then sceneEnterConnection:Disconnect();sceneEnterConnection=nil end
     for instance in pairs(effectGuards) do removeEffectGuard(instance) end
     restoreCallbacks()
     restoreGeometry()
@@ -2089,12 +2128,28 @@ local function stopDeepOptimize()
 end
 local function startDeepOptimize()
     if deepJob then return end
+    -- Trả nhà event khi vào instance; không bắt native chờ mô hình đã cất.
+    if sceneInstancing.InstanceGlobalEnter then
+        sceneEnterConnection=sceneInstancing.InstanceGlobalEnter:Connect(function()restoreGeometry(true)end)
+    end
     deepJob=task.defer(function()
         local ok,value=pcall(function()
             return require(game:GetService("ReplicatedStorage").Library.Variables)
         end)
         if ok and type(value)=="table" then nativeVariables=value end
         while controller.active and states.super do
+            -- Chỉ nhân vật local được giữ để di chuyển, farm và nhận dữ liệu.
+            -- Nhịp chậm còn bắt được Character đã Parent trước khi Player.Character cập nhật.
+            for _,player in ipairs(players:GetPlayers()) do
+                local character=player.Character
+                if player~=localPlayer and character and character.Parent==workspace then parkGeometry(character) end
+            end
+            if sceneInstancing.GetInstanceID()~=nil then restoreGeometry(true)
+            else
+                local things=workspace:FindFirstChild("__THINGS")
+                local plots=things and things:FindFirstChild("Plots")
+                if plots then for _,plot in ipairs(plots:GetChildren()) do parkGeometry(plot) end end
+            end
             -- Dùng nhánh low-detail sẵn của game: bỏ pet người khác, particle,
             -- frontend trứng/máy; vẫn giữ PlayerPet/Networking/ack hatch.
             if nativeVariables then
@@ -2114,9 +2169,12 @@ local function startDeepOptimize()
             end
             -- Không giữ geometry của world cũ sau khi map đã được dỡ.
             for instance,parent in pairs(parkedGeometry) do
-                if parent~=workspace and not parent:IsDescendantOf(workspace) then
+                if instance.Parent~=sceneVault then
+                    -- Native đã Destroy hoặc tự nhận lại object: bỏ tham chiếu của phiên.
                     parkedGeometry[instance]=nil;deepMetrics.parked-=1
-                    if instance.Parent==nil then pcall(function()instance:Destroy()end) end
+                elseif not hasLiveSceneParent(parent) then
+                    parkedGeometry[instance]=nil;deepMetrics.parked-=1
+                    if instance.Parent==sceneVault then pcall(function()instance:Destroy()end) end
                 end
             end
             for connection in pairs(suspendedCallbacks) do
@@ -2297,7 +2355,7 @@ local function watchRoots()
         connections[#connections+1]=root.DescendantAdded:Connect(function(instance)
             if not controller.active or not anyVisual() then return end
             if not originals[instance] and not hasVisualProperties(instance)
-                and not (states.super and isExteriorRoot(instance)) then return end
+                and not (states.super and (isExteriorRoot(instance) or isRankSceneryRoot(instance) or isOtherCharacter(instance))) then return end
             enqueue(instance)
             startProcessing()
         end)
@@ -2478,6 +2536,7 @@ controller.stop=function()
     states.super,states.objects,states.lootBoxes=false,false,false
     disconnectWatches()
     stopDeepOptimize()
+    if #sceneVault:GetChildren()==0 then sceneVault:Destroy() end
     if damageConnection then damageConnection:Disconnect();damageConnection=nil end
     for object in pairs(objectBoxes) do removeObjectBox(object) end
     for instance in pairs(originals) do applyProperties(instance,{}) end
