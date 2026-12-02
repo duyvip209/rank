@@ -575,10 +575,7 @@ if playMode=="normal" then
 end
 
 -- Tiêu đề và SideIcon giống Inventory: nổi trực tiếp trên mép, không có nền badge.
--- Khôi phục thanh Roblox khi Super ẩn chat/topbar; không phụ thuộc phím Esc/mobile.
-local menuButton,menuLabel=button(panel,greenTemplate,"RobloxMenu","Menu",620,8,48,38)
-menuLabel.TextSize=16
-gui:SetAttribute("DuyDuyRobloxMenuRecovery",true)
+-- Giữ action bên ngoài cho launcher cũ. Bảng rank không tạo nút Menu.
 registry:Register("ShowRobloxMenu","button",{},function()
     local feature=features.OptimizeSuper
     if feature and type(feature.restoreCoreUI)=="function" then return feature.restoreCoreUI() end
@@ -586,7 +583,6 @@ registry:Register("ShowRobloxMenu","button",{},function()
     pcall(function()game:GetService("StarterGui"):SetCore("TopbarEnabled",true)end)
 end,{name="Show Roblox menu",tab="Window"})
 registered[#registered+1]="ShowRobloxMenu"
-connections[#connections+1]=menuButton.Activated:Connect(function()registry:Press("ShowRobloxMenu")end)
 -- [UI-08] BRAND — ảnh pet, khoảng cách và chữ Admin Command
 local badge = group(panel,"Brand",8,-31,350,64)
 badge.ZIndex = 20
