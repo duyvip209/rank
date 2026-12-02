@@ -80,7 +80,6 @@ local dir = require(client.Parent.Directory)
 local net = require(client.Network)
 local map = require(client.MapCmds)
 local zones = require(client.ZoneCmds)
-local breaks = require(client.BreakableCmds)
 local orb = require(client.OrbCmds.Orb)
 local orbDist = orb.CollectDistance
 local jobs = {}
@@ -124,15 +123,47 @@ local petCmds = require(client.PetCmds)
 local breakableFrontend = require(client.BreakableFrontend)
 local zoneParentType = require(client.Parent.Types.Breakables).ParentType.Zone
 local fastFarmState
+local targetPool:any={models={},pending={},connections={},nextScan=0}
+local farmMetrics={scans=0,bulkSends=0,taps=0}
+local function resetTargetPool()
+    for _,connection in ipairs(targetPool.connections) do connection:Disconnect() end
+    targetPool={models={},pending={},connections={},nextScan=0}
+end
+local function includeTarget(model)
+    local parentType,parentId=model:GetAttribute("ParentType"),model:GetAttribute("ParentID")
+    if parentType==nil or parentId==nil then targetPool.pending[model]=true
+    elseif parentType==zoneParentType and parentId==targetPool.zone then targetPool.models[model]=true end
+end
 
 -- Xếp breaker trong vòng farm hiện tại theo chest và lượng máu.
-local function fastFarmTargets(zone)
+local function fastFarmTargets(zone,skipSort)
     local things = workspace:FindFirstChild("__THINGS")
     local folder = things and things:FindFirstChild("Breakables")
     local targets = {}
-    if not folder then return targets end
-
-    for _, model in ipairs(folder:GetChildren()) do
+    if not folder then
+        if targetPool.folder then resetTargetPool() end
+        return targets
+    end
+    if targetPool.folder~=folder or targetPool.zone~=zone then
+        resetTargetPool();targetPool.folder=folder;targetPool.zone=zone
+        targetPool.connections={folder.ChildAdded:Connect(includeTarget),folder.ChildRemoved:Connect(function(model)
+            targetPool.models[model]=nil;targetPool.pending[model]=nil
+        end)}
+    end
+    if os.clock()>=targetPool.nextScan then
+        targetPool.nextScan=os.clock()+2;farmMetrics.scans+=1
+        table.clear(targetPool.models);table.clear(targetPool.pending)
+        for _,model in ipairs(folder:GetChildren()) do includeTarget(model) end
+    end
+    for model in pairs(targetPool.pending) do
+        local parentType,parentId=model:GetAttribute("ParentType"),model:GetAttribute("ParentID")
+        if model.Parent~=folder or (parentType~=nil and parentId~=nil) then
+            targetPool.pending[model]=nil
+            if model.Parent==folder then includeTarget(model) end
+        end
+    end
+    for model in pairs(targetPool.models) do
+        if model.Parent~=folder then targetPool.models[model]=nil;continue end
         if model:GetAttribute("ParentType") ~= zoneParentType or model:GetAttribute("ParentID") ~= zone then
             continue
         end
@@ -144,11 +175,11 @@ local function fastFarmTargets(zone)
 
         table.insert(targets, { uid = uid, health = data.health, chest = data.class == "Chest" })
     end
-    table.sort(targets, function(a, b)
+    if not skipSort then table.sort(targets, function(a, b)
         if a.chest ~= b.chest then return a.chest end
         if a.health ~= b.health then return a.health < b.health end
         return tostring(a.uid) < tostring(b.uid)
-    end)
+    end) end
     return targets
 end
 
@@ -171,7 +202,10 @@ local function fastFarmStep(state)
         clearFastFarmTargets(pets, state.assigned)
         state.zone = zone
     end
-    if not zone then return end
+    if not zone then
+        if targetPool.folder then resetTargetPool() end
+        return
+    end
 
     local now = os.clock()
     if now >= state.nextEquip then
@@ -212,20 +246,28 @@ local function fastFarmStep(state)
         table.clear(state.assigned)
         return
     end
-    local changed = false
+    local changed, mismatch = false, false
     for id, uid in pairs(assigned) do
-        if state.assigned[id] ~= uid then
+        if state.lastSent[id] ~= uid then
             changed = true
             break
         end
     end
-    if changed or now >= state.nextSend then
+    for id in pairs(state.lastSent) do if assigned[id]==nil then changed=true;break end end
+    for _,pet in pairs(pets) do
+        local uid=pet.euid and assigned[pet.euid]
+        if uid and (pet:GetTargetType()~="Breakable" or pet:GetTargetValue()~=uid) then mismatch=true;break end
+    end
+    if (changed or mismatch) and now >= state.nextSend then
         net.Fire("Breakables_JoinPetBulk", assigned)
-        state.nextSend = now + 1
+        state.lastSent=table.clone(assigned)
+        farmMetrics.bulkSends+=1
+        state.nextSend = now + 0.25
     end
     state.assigned = assigned
     if not jobs.tap then
         net.UnreliableFire("Breakables_PlayerDealDamage", targets[1].uid)
+        farmMetrics.taps+=1
     end
 end
 
@@ -234,7 +276,7 @@ features.FarmFastFarm = {
     duy = function(on)
         if on then
             if fastFarmState then return end
-            local state = { assigned = {}, nextEquip = 0, nextSend = 0 }
+            local state = { assigned = {}, lastSent={}, nextEquip = 0, nextSend = 0 }
             fastFarmState = state
             run("fastFarm", true, 0.2, function() fastFarmStep(state) end)
         elseif fastFarmState then
@@ -242,6 +284,7 @@ features.FarmFastFarm = {
             local state = fastFarmState
             fastFarmState = nil
             clearFastFarmTargets(playerPet.GetByPlayer(player) or {}, state.assigned)
+            if not jobs.tap then resetTargetPool() end
         end
     end,
 }
@@ -254,19 +297,16 @@ features.FarmAutoTap = {
             local zone = map.GetCurrentZone()
             if not zone then return end
 
-            local ids = {}
-            for _, class in ipairs({ "Normal", "Chest" }) do
-                for _, obj in pairs(breaks.AllByZoneAndClass(zone, class)) do
-                    local id = obj:GetAttribute("BreakableUID")
-                    if id then ids[#ids + 1] = id end
-                end
-            end
-            if #ids > 0 then
-                net.UnreliableFire("Breakables_PlayerDealDamage", ids[math.random(#ids)])
+            local targets=fastFarmTargets(zone,true)
+            if #targets > 0 then
+                net.UnreliableFire("Breakables_PlayerDealDamage", targets[math.random(#targets)].uid)
+                farmMetrics.taps+=1
             end
         end)
+        if not on and not jobs.fastFarm then resetTargetPool() end
     end,
 }
+features.FarmFastFarm.metrics=function()return table.clone(farmMetrics)end
 
 
 -- Thử mua area kế tiếp mỗi 5 giây.
@@ -840,7 +880,7 @@ local function openSelectedGifts()
                     while openingGifts and selectedGifts[current] do
                         local live = readGiftAmounts()
                         if live and (live[current] or 0) < before then break end
-                        task.wait()
+                        task.wait(0.15)
                     end
                 else
                     local message = tostring((ok and reason or (not ok and success)) or ""):lower()
@@ -849,10 +889,10 @@ local function openSelectedGifts()
                     task.wait(retryDelay)
                 end
             else
-                task.wait(0.5)
+                task.wait(2)
             end
         else
-            task.wait(0.5)
+            task.wait(2)
         end
     end
     giftJob = nil
@@ -972,6 +1012,7 @@ features.AutoEquipEnchant = {
         local rebuild = appliedEnchantRevision ~= nil and appliedEnchantRevision ~= revision
         local rank
         local lastError
+        local cachedCandidates,nextCandidates,candidateRevision=nil,0,nil
 
         -- Đồng bộ bộ enchant đang đeo với danh sách yêu cầu.
         local function step()
@@ -995,11 +1036,16 @@ features.AutoEquipEnchant = {
             if rank ~= data.Rank then
                 rank = data.Rank
                 table.clear(rejected)
+                nextCandidates=0
             end
             -- Clear button reset danh sách yêu cầu; danh sách rỗng thì dừng equip.
             if #enchantWanted == 0 then return end
             local slots = enchantSlots(data)
-            local plan = enchantPlan(enchantCandidates(), slots, rejected)
+            if not cachedCandidates or os.clock()>=nextCandidates or candidateRevision~=enchantRevision then
+                cachedCandidates=enchantCandidates()
+                nextCandidates=os.clock()+3;candidateRevision=enchantRevision
+            end
+            local plan = enchantPlan(cachedCandidates, slots, rejected)
             if #plan == 0 then return end
 
             -- Gửi một thao tác slot và đánh dấu đang chờ xác nhận.
@@ -1049,7 +1095,7 @@ features.AutoEquipEnchant = {
                     lastError = tostring(err)
                     warn("[Auto Enchant] " .. lastError)
                 elseif ok then lastError = nil end
-                task.wait(0.5)
+                task.wait(1)
             end
         end)
     end,
@@ -1592,8 +1638,13 @@ local queue, pending = {}, setmetatable({}, {__mode="k"})
 local first, last = 1, 0
 local processing = false
 local syncItemPopups
+local deepJob
+local nativeVariables
+local parkedGeometry = {}
+local suspendedCallbacks = {}
+local deepMetrics = {parked=0, suspended=0}
 
--- Chỉ thay đổi hiển thị cục bộ; không xóa instance hay thay đổi dữ liệu game.
+-- Không thay cây dữ liệu farm/map. Super còn tạm cất geometry trang trí an toàn.
 local states = {
     lootBoxes = false,
     objects = false,
@@ -1770,7 +1821,8 @@ end
 -- Chọn thuộc tính hiển thị cần đổi theo loại instance.
 local function getHiddenProperties(instance)
     if instance:IsA("BasePart") then
-        return states.super and {{"LocalTransparencyModifier",1},{"CastShadow",false}}
+        return states.super and {{"LocalTransparencyModifier",1},{"CastShadow",false},
+            {"Material",Enum.Material.Plastic},{"Reflectance",0}}
             or {{"LocalTransparencyModifier",1}}
     elseif instance:IsA("Decal") or instance:IsA("Texture") then
         return { { "Transparency", 1 } }
@@ -1902,6 +1954,141 @@ local function shouldHide(instance)
         or ((states.lootBoxes or states.super) and isWorldEffect(instance))
 end
 
+-- [RANK-SUPER-SCENE] Chỉ cất part trang trí lá, không collision/constraint/interaction.
+-- Giữ nguyên __THINGS, breakables, trứng, marker, sàn và các truy vấn MapCmds.
+local protectedGeometryNames = {
+    "zone","spawn","tele","bound","trigger","portal","egg","gate","break",
+    "chest","dotted","marker","landing","center","prompt","interact","merchant",
+    "machine","orb","sign","ground","floor","wall","collision","limit","pad",
+}
+local function isExteriorRoot(instance)
+    if instance.Parent~=workspace or not (instance:IsA("Model") or instance:IsA("Folder")) then return false end
+    local name=instance.Name
+    -- Cảnh ngoài map; không cất MapN, zone, nhân vật hoặc __THINGS.
+    return name=="ALWAYS_RENDERING" or name:match("^ALWAYS_RENDERING_%d+$")~=nil
+        or name:match("^Border%d+$")~=nil or name:match("^FlyBorder%d+$")~=nil
+        or name=="PSX Hall" or name=="PSX Portal"
+end
+local function canParkGeometry(instance)
+    if states.super and isExteriorRoot(instance) then return true end
+    if not states.super or not instance:IsA("BasePart") or not instance.Anchored
+        or instance.CanCollide or #instance:GetChildren()>0 or not isMapGeometry(instance) then return false end
+    local node=instance
+    while node and node~=workspace do
+        local name=string.lower(node.Name)
+        for _,word in ipairs(protectedGeometryNames) do
+            if name:find(word,1,true) then return false end
+        end
+        node=node.Parent
+    end
+    -- Loại cả part là PrimaryPart dù không có con: native có thể dùng làm điểm đến.
+    local parent=instance.Parent
+    if parent and parent:IsA("Model") and parent.PrimaryPart==instance then return false end
+    return true
+end
+local function parkGeometry(instance)
+    if not canParkGeometry(instance) then return false end
+    local parent=instance.Parent
+    local ok=pcall(function()instance.Parent=nil end)
+    if ok and instance.Parent==nil then
+        parkedGeometry[instance]=parent
+        deepMetrics.parked+=1
+        return true
+    end
+    return false
+end
+local function restoreGeometry()
+    for instance,parent in pairs(parkedGeometry) do
+        -- Map/world cũ đã unload: không dựng lại geometry của world đó.
+        if instance.Parent==nil then
+            if parent==workspace or parent:IsDescendantOf(workspace) then
+                pcall(function()instance.Parent=parent end)
+            else pcall(function()instance:Destroy()end) end
+        end
+        parkedGeometry[instance]=nil
+    end
+    deepMetrics.parked=0
+end
+
+-- [RANK-SUPER-CALLBACKS] Danh sách callback chỉ hiển thị; không tắt cả LocalScript.
+-- Chỉ thêm nguồn sau khi đã đọc callback của game, không dùng tên gần giống.
+local cosmeticCallbackSources = {
+    -- Dòng khai báo callback native v1216; khác phiên bản thì bỏ qua thay vì đoán.
+    ["Scripts.Game.Lighting Manager"]={[78]=true},
+    ["Scripts.Game.Machine Animations.Gold Machine Anim"]={[43]=true},
+    ["Scripts.Game.Machine Animations.Index Machine Anim"]={[76]=true},
+    ["Scripts.Game.Machine Animations.Item Creator Anim"]={[41]=true},
+}
+local cosmeticModuleSources = {
+    -- Chỉ phần màu/particle/serial FX. Giữ exportParallel, bulkMove và PlayerPet.
+    ["ReplicatedStorage.Library.Client.CustomPet"]={[3866]=true},
+}
+local function restoreCallbacks()
+    for connection in pairs(suspendedCallbacks) do
+        if connection.Connected~=false then pcall(function()connection:Enable()end) end
+        suspendedCallbacks[connection]=nil
+    end
+    deepMetrics.suspended=0
+end
+local function suspendCosmeticCallbacks()
+    if type(getconnections)~="function" or not debug or type(debug.info)~="function" then return end
+    local prefix="Players."..localPlayer.Name..".PlayerScripts."
+    for _,signal in ipairs({runService.Heartbeat,runService.RenderStepped}) do
+        local ok,items=pcall(getconnections,signal)
+        if ok then for _,connection in ipairs(items) do
+            local fn=connection.Function
+            if connection.Enabled==true and not suspendedCallbacks[connection] and type(fn)=="function" then
+                local got,source=pcall(function()return debug.info(fn,"s")end)
+                local suffix=got and source:sub(1,#prefix)==prefix and source:sub(#prefix+1)
+                local allowed=suffix and cosmeticCallbackSources[suffix] or (got and cosmeticModuleSources[source])
+                if allowed and allowed[debug.info(fn,"l")] then
+                    local disabled=pcall(function()connection:Disable()end)
+                    if disabled then suspendedCallbacks[connection]=true;deepMetrics.suspended+=1 end
+                end
+            end
+        end end
+    end
+end
+local function stopDeepOptimize()
+    if deepJob then pcall(task.cancel,deepJob);deepJob=nil end
+    restoreCallbacks()
+    restoreGeometry()
+    if nativeVariables then applyProperties(nativeVariables,{}) end
+    deepMetrics.nativePotato=false
+end
+local function startDeepOptimize()
+    if deepJob then return end
+    deepJob=task.defer(function()
+        local ok,value=pcall(function()
+            return require(game:GetService("ReplicatedStorage").Library.Variables)
+        end)
+        if ok and type(value)=="table" then nativeVariables=value end
+        while controller.active and states.super do
+            -- Dùng nhánh low-detail sẵn của game: bỏ pet người khác, particle,
+            -- frontend trứng/máy; vẫn giữ PlayerPet/Networking/ack hatch.
+            if nativeVariables then
+                applyProperties(nativeVariables,{PotatoMode=true})
+                deepMetrics.nativePotato=nativeVariables.PotatoMode==true
+            end
+            suspendCosmeticCallbacks()
+            -- Không giữ geometry của world cũ sau khi map đã được dỡ.
+            for instance,parent in pairs(parkedGeometry) do
+                if parent~=workspace and not parent:IsDescendantOf(workspace) then
+                    parkedGeometry[instance]=nil;deepMetrics.parked-=1
+                    if instance.Parent==nil then pcall(function()instance:Destroy()end) end
+                end
+            end
+            for connection in pairs(suspendedCallbacks) do
+                if connection.Connected==false then
+                    suspendedCallbacks[connection]=nil;deepMetrics.suspended-=1
+                end
+            end
+            task.wait(5)
+        end
+    end)
+end
+controller.deepMetrics=deepMetrics
+
 -- Dùng chung quyền tắt cảnh 3D giữa Super và Stats Event.
 local function requestRendering(owner, off)
     if not controller.active then
@@ -1957,12 +2144,14 @@ end
 
 local function processOne(instance)
     -- Lighting có bộ thuộc tính toàn cục riêng, không phục hồi trong lượt quét cảnh.
-    if instance == lighting then return end
+    if instance == lighting then return false end
+    if parkGeometry(instance) then return true end
     if states.objects and not states.super and instance:IsA("BasePart") then
         local object = getZoneObject(instance)
         if object then ensureObjectBox(object) end
     end
     setLocalHidden(instance, shouldHide(instance))
+    return false
 end
 
 local function refreshEventVisuals()
@@ -1977,8 +2166,8 @@ local function startProcessing()
     task.defer(function()
         local lastError
         while controller.active and first <= last do
-            local deadline = os.clock()+0.002
-            for _=1,120 do
+            local deadline = os.clock()+0.00075
+            for _=1,64 do
                 if first>last or os.clock()>=deadline then break end
                 local entry=queue[first]
                 queue[first]=nil
@@ -1987,8 +2176,8 @@ local function startProcessing()
                 local object=entry.instance
                 local ok, problem=pcall(function()
                     if object.Parent then
-                        processOne(object)
-                        if entry.walk then
+                        local parked=processOne(object)
+                        if entry.walk and not parked then
                             for _,child in ipairs(object:GetChildren()) do enqueue(child,true) end
                         end
                     elseif originals[object] then
@@ -2021,7 +2210,7 @@ local function watchRoots()
     for _, root in ipairs({workspace, lighting, playerGui}) do
         connections[#connections+1]=root.DescendantAdded:Connect(function(instance)
             if not controller.active or not anyVisual() then return end
-            enqueue(instance,true)
+            enqueue(instance,false)
             startProcessing()
         end)
     end
@@ -2110,6 +2299,7 @@ local function updateState(key, enabled)
         end
     end
     if key == "super" then
+        if enabled then startDeepOptimize() else stopDeepOptimize() end
         controller.refreshEvent = not enabled
         requestRendering("super", enabled)
         syncItemPopups()
@@ -2194,6 +2384,7 @@ controller.stop=function()
     if not controller.active then return end
     states.super,states.objects,states.lootBoxes=false,false,false
     disconnectWatches()
+    stopDeepOptimize()
     if damageConnection then damageConnection:Disconnect();damageConnection=nil end
     for object in pairs(objectBoxes) do removeObjectBox(object) end
     for instance in pairs(originals) do applyProperties(instance,{}) end
@@ -2336,7 +2527,7 @@ end
 local api={}
 api.Defaults={FarmAutoTap=true,FarmInfinityPetSpeed=true,FarmFastFarm=true,
  FarmAutoCollectOrb=true,OptimizeDisableLootBoxes=true,OptimizeDisableObjects=true,
- OptimizeSuper=true,AutoOpenGifts=true,AutoClaimFreeGift=true,AutoEquipEnchant=true,
+ OptimizeSuper=true,OptimizeFpsLimit=false,AutoOpenGifts=true,AutoClaimFreeGift=true,AutoEquipEnchant=true,
  WebhookEnabled=true,RankWebhookEnabled=true,MailAutoClaim=true,
  FarmAutoPetSlot=true,FarmAutoEggSlot=true,FarmAutoBuyNextArea=true}
 local loaded,all={},{}
@@ -2351,9 +2542,11 @@ function api.SetRankMode(on)
 end
 local hidden=setmetatable({},{__mode="k"})
 local uiConnections={}
+local uiAddedConnection
 local protectedGui
 local function restoreGameUI()
- for _,connection in ipairs(uiConnections) do connection:Disconnect() end
+ if uiAddedConnection then uiAddedConnection:Disconnect();uiAddedConnection=nil end
+ for _,record in pairs(uiConnections) do record.enabled:Disconnect();record.destroying:Disconnect() end
  table.clear(uiConnections)
  for gui,enabled in pairs(hidden) do if gui.Parent and gui.Enabled==false then gui.Enabled=enabled end end
  table.clear(hidden)
@@ -2366,12 +2559,18 @@ local function suppressGameUI(on)
   if gui==protectedGui or not gui:IsA("ScreenGui") or hidden[gui]~=nil then return end
   hidden[gui]=gui.Enabled
   gui.Enabled=false
-  uiConnections[#uiConnections+1]=gui:GetPropertyChangedSignal("Enabled"):Connect(function()
+  local record={}
+  uiConnections[gui]=record
+  record.enabled=gui:GetPropertyChangedSignal("Enabled"):Connect(function()
    if gui.Enabled then gui.Enabled=false end
+  end)
+  record.destroying=gui.Destroying:Connect(function()
+   record.enabled:Disconnect();record.destroying:Disconnect()
+   uiConnections[gui]=nil;hidden[gui]=nil
   end)
  end
  for _,gui in ipairs(pg:GetChildren()) do hide(gui) end
- uiConnections[#uiConnections+1]=pg.ChildAdded:Connect(hide)
+ uiAddedConnection=pg.ChildAdded:Connect(hide)
 end
 function api.Stop()
  if antiAfkStop then antiAfkStop();antiAfkStop=nil end
@@ -2389,6 +2588,7 @@ function api.Configure(config,gui)
   loaded[name]=moduleFactories[name]()
   for flag,feature in pairs(loaded[name]) do all[flag]=feature end
  end
+ if config.fpsTarget~=nil then assert(all.OptimizeFpsLimit.setTarget(config.fpsTarget),"Invalid fpsTarget") end
  for _,id in ipairs(rankSettings) do
   local feature=all[id]
   local choice={original=feature.duy,wanted=true}
