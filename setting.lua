@@ -1818,23 +1818,25 @@ local function isFolderDisabled(name)
 end
 
 -- Chọn thuộc tính hiển thị cần đổi theo loại instance.
+local noVisualChanges = {}
+local hiddenPart = {LocalTransparencyModifier=1}
+local hiddenSuperPart = {LocalTransparencyModifier=1, CastShadow=false, Material=Enum.Material.Plastic, Reflectance=0}
+local hiddenTexture = {Transparency=1}
+local hiddenSky = {CelestialBodiesShown=false, StarCount=0}
+local hiddenAtmosphere = {Density=0, Haze=0, Glare=0}
+local hiddenParticles = {Enabled=false, Transparency=invisibleParticles}
+local hiddenEffect = {Enabled=false}
 local function getHiddenProperties(instance)
     if instance:IsA("BasePart") then
-        return states.super and {{"LocalTransparencyModifier",1},{"CastShadow",false},
-            {"Material",Enum.Material.Plastic},{"Reflectance",0}}
-            or {{"LocalTransparencyModifier",1}}
+        return states.super and hiddenSuperPart or hiddenPart
     elseif instance:IsA("Decal") or instance:IsA("Texture") then
-        return { { "Transparency", 1 } }
+        return hiddenTexture
     elseif instance:IsA("Sky") then
-        return {{"CelestialBodiesShown",false},{"StarCount",0}}
+        return hiddenSky
     elseif instance:IsA("Atmosphere") then
-        return {
-            { "Density", 0 },
-            { "Haze", 0 },
-            { "Glare", 0 },
-        }
+        return hiddenAtmosphere
     elseif instance:IsA("ParticleEmitter") then
-        return { { "Enabled", false }, { "Transparency", invisibleParticles } }
+        return hiddenParticles
     elseif instance:IsA("Trail")
         or instance:IsA("Beam") or instance:IsA("BillboardGui")
         or instance:IsA("SurfaceGui") or instance:IsA("Highlight")
@@ -1842,7 +1844,7 @@ local function getHiddenProperties(instance)
         or instance:IsA("Sparkles") or instance:IsA("PostEffect")
         or instance:IsA("Clouds") or instance:IsA("PointLight")
         or instance:IsA("SpotLight") or instance:IsA("SurfaceLight") then
-        return { { "Enabled", false } }
+        return hiddenEffect
     end
     return nil
 end
@@ -1862,7 +1864,7 @@ end
 
 local function applyProperties(instance, desired)
     local saved = originals[instance]
-    local written = applied[instance] or {}
+    local written = applied[instance]
     if saved then
         for property, value in pairs(saved) do
             if desired[property] == nil then
@@ -1876,23 +1878,21 @@ local function applyProperties(instance, desired)
     end
     for property, value in pairs(desired) do
         local ok, current = readProperty(instance, property)
-        if ok then
+        if ok and current ~= value and writeProperty(instance, property, value) then
             saved = saved or {}
-            originals[instance] = saved
+            written = written or {}
             if saved[property] == nil then saved[property] = current end
-            if current == value or writeProperty(instance, property, value) then written[property] = value end
+            written[property] = value
         end
     end
-    if saved and next(saved) then applied[instance] = written
+    if saved and next(saved) then originals[instance], applied[instance] = saved, written
     else originals[instance], applied[instance] = nil, nil end
 end
 
 local function setLocalHidden(instance, hidden)
-    local desired = {}
-    if hidden then
-        for _, entry in ipairs(getHiddenProperties(instance) or {}) do desired[entry[1]] = entry[2] end
-    end
+    local desired = (hidden and getHiddenProperties(instance)) or noVisualChanges
     if instance:IsA("Terrain") and states.super then
+        desired = table.clone(desired)
         desired.WaterWaveSize, desired.WaterWaveSpeed = 0, 0
         desired.WaterReflectance, desired.WaterTransparency, desired.Decoration = 0, 1, false
     end
@@ -2172,6 +2172,18 @@ local function refreshEventVisuals()
     if feature and type(feature.refresh) == "function" then feature.refresh() end
 end
 
+local function processVisualEntry(entry)
+    local object=entry.instance
+    if object.Parent then
+        local parked=processOne(object)
+        if entry.walk and not parked then
+            for _,child in ipairs(object:GetChildren()) do enqueue(child,true) end
+        end
+    elseif originals[object] then
+        applyProperties(object,noVisualChanges)
+    end
+end
+
 local function startProcessing()
     if processing then return end
     processing = true
@@ -2185,17 +2197,7 @@ local function startProcessing()
                 queue[first]=nil
                 first+=1
                 pending[entry.instance]=nil
-                local object=entry.instance
-                local ok, problem=pcall(function()
-                    if object.Parent then
-                        local parked=processOne(object)
-                        if entry.walk and not parked then
-                            for _,child in ipairs(object:GetChildren()) do enqueue(child,true) end
-                        end
-                    elseif originals[object] then
-                        applyProperties(object,{})
-                    end
-                end)
+                local ok, problem=pcall(processVisualEntry,entry)
                 if not ok and tostring(problem)~=lastError then
                     lastError=tostring(problem)
                     warn("[Optimize] " .. lastError)
@@ -2306,6 +2308,8 @@ local function updateState(key, enabled)
     enabled = enabled == true
     if states[key] == enabled then return end
     states[key] = enabled
+    -- Super đã bao phủ hai bộ lọc nhẹ. Áp lựa chọn đó khi tắt Super.
+    if states.super and key ~= "super" then return end
     if key == "objects" or key == "super" then
         if states.objects and not states.super then
             task.defer(connectObjectDamage)
@@ -2560,8 +2564,7 @@ local hidden=setmetatable({},{__mode="k"})
 local uiConnections={}
 local uiAddedConnection
 local protectedGui
--- [RANK-CORE-UI] Ẩn thanh Roblox bằng API, không Destroy CoreGui/CoreScripts.
--- Nút Menu trên bảng riêng gọi restoreCoreUI(true), luôn có đường mở lại menu.
+-- [RANK-CORE-UI] Super ẩn thanh Roblox và lưu trạng thái để khôi phục khi tắt.
 local coreStates={}
 local topbarState
 local function restoreCoreUI(reveal)
@@ -2582,8 +2585,7 @@ local function suppressCoreUI()
   end
  end
  local ok,value=pcall(function()return starter:GetCore("TopbarEnabled")end)
- if ok and type(value)=="boolean" and protectedGui
-  and protectedGui:GetAttribute("DuyDuyRobloxMenuRecovery")==true then
+ if ok and type(value)=="boolean" then
   topbarState=value
   pcall(function()starter:SetCore("TopbarEnabled",false)end)
  end
