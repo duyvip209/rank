@@ -1623,7 +1623,6 @@ local features = {}
 local lighting = game:GetService("Lighting")
 local players = game:GetService("Players")
 local localPlayer = players.LocalPlayer
-local playerGui = localPlayer:WaitForChild("PlayerGui")
 local tweenService = game:GetService("TweenService")
 local runService = game:GetService("RunService")
 local environment = type(getgenv) == "function" and getgenv() or _G
@@ -2142,10 +2141,23 @@ local function enqueue(instance, walk)
     pending[instance], queue[last] = item, item
 end
 
+local visualClasses={}
+local function hasVisualProperties(instance)
+    local class=instance.ClassName
+    local supported=visualClasses[class]
+    if supported==nil then
+        supported=instance:IsA("BasePart") or instance:IsA("Terrain") or instance:IsA("Decal")
+            or instance:IsA("Texture") or instance:IsA("Sky") or isWorldEffect(instance)
+        visualClasses[class]=supported
+    end
+    return supported
+end
+
 local function processOne(instance)
     -- Lighting có bộ thuộc tính toàn cục riêng, không phục hồi trong lượt quét cảnh.
     if instance == lighting then return false end
     if parkGeometry(instance) then return true end
+    if not originals[instance] and not hasVisualProperties(instance) then return false end
     if states.objects and not states.super and instance:IsA("BasePart") then
         local object = getZoneObject(instance)
         if object then ensureObjectBox(object) end
@@ -2205,11 +2217,15 @@ local function disconnectWatches()
     table.clear(connections)
 end
 
+-- ScreenGui được quản lý riêng trong suppressGameUI. Bộ lọc cảnh chỉ dùng Workspace và Lighting.
+local visualRoots={workspace,lighting}
 local function watchRoots()
     if #connections>0 or not anyVisual() then return end
-    for _, root in ipairs({workspace, lighting, playerGui}) do
+    for _, root in ipairs(visualRoots) do
         connections[#connections+1]=root.DescendantAdded:Connect(function(instance)
             if not controller.active or not anyVisual() then return end
+            if not originals[instance] and not hasVisualProperties(instance)
+                and not (states.super and isExteriorRoot(instance)) then return end
             enqueue(instance,false)
             startProcessing()
         end)
@@ -2227,7 +2243,7 @@ end
 local function refreshVisuals()
     if anyVisual() then
         watchRoots()
-        for _,root in ipairs({workspace,lighting,playerGui}) do enqueue(root,true) end
+        for _,root in ipairs(visualRoots) do enqueue(root,true) end
     else
         disconnectWatches()
         for instance in pairs(originals) do enqueue(instance,false) end
