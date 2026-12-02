@@ -841,7 +841,7 @@ local function renderInventory(data)
             card={box=box,image=image,title=title,amount=amount,nameHeight=38}
             cards[row.key]=card
         end
-        card.box.LayoutOrder=index
+        if card.box.LayoutOrder~=index then card.box.LayoutOrder=index end
         if card.image.Image~=row.icon then card.image.Image=row.icon end
         if card.title.Text~=row.name then
             card.title.Text=row.name
@@ -866,6 +866,13 @@ local function renderInventory(data)
     previousSignature=data.signature
 end
 -- [UI-STATS-WORKER] — một worker hiển thị, hủy qua lifecycle UI khi đóng/reload.
+local function inventoryInView()
+    local top=scroll.AbsolutePosition.Y
+    local height=scroll.AbsoluteWindowSize.Y
+    local inventoryTop=inventory.AbsolutePosition.Y
+    return height>0 and inventoryTop<top+height
+        and inventoryTop+inventory.AbsoluteSize.Y>top
+end
 local function startStatistics()
     if statsJob then return end
     local statistics=features.Statistics
@@ -885,16 +892,18 @@ local function startStatistics()
         local nextInventory=0
         while not controller.stopped do
             local optimize=getgenv().DuyDuyRankOptimize
-            local lean=optimize and optimize.active and optimize.states.super
-            if gui.Enabled then
+            local lean=optimize and optimize.active and optimize.states and optimize.states.super
+            local panelVisible=gui.Enabled and panel.Visible
+            if panelVisible then
                 update("Rank",rankFeatures.RankStatistics.Read,renderRankInfo)
                 update("Info1",statistics.ReadInfo1,renderInfo1)
-                if os.clock()>=nextInventory then
+                -- Dựng danh sách lần đầu để bố cục ổn định, sau đó chỉ làm mới khi nhìn thấy kho.
+                if os.clock()>=nextInventory and (not lean or previousSignature==nil or inventoryInView()) then
                     update("Inventory",statistics.ReadInventory,renderInventory)
                     nextInventory=os.clock()+(lean and 5 or 1)
                 end
             end
-            task.wait(gui.Enabled and (lean and 2 or 1) or 5)
+            task.wait(panelVisible and (lean and 2 or 1) or 2)
         end
     end)
 end
