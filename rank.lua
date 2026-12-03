@@ -1004,7 +1004,6 @@ if type(input)~="table" then input={} end
 local clock = input.clock or os.clock
 local startedAt = input.startedAt or clock()
 local statsApi, base = nil, {}
-local petCache, petCacheAt
 local function statsDependencies()
     if statsApi then return statsApi end
     local lib=assert(game:GetService("ReplicatedStorage"):WaitForChild("Library",10),"Game Library unavailable")
@@ -1013,8 +1012,6 @@ local function statsDependencies()
         map=require(lib.Client.MapCmds), pets=require(lib.Client.PetCmds),
         zoneCmds=require(lib.Client.ZoneCmds),worlds=require(lib.Util.WorldsUtil),
         eggs=require(lib.Client.EggCmds), zones=require(lib.Directory.Zones),
-        directory=require(lib.Directory.Pets), items=require(lib.Items),
-        calc=require(lib.Balancing.CalcPetPower), constants=require(lib.Balancing.Constants),
     }
     return statsApi
 end
@@ -1033,79 +1030,24 @@ features.Statistics=stats
 -- [ST-CORE] END
 
 -- ============================================================================
--- [ST-PETS] BEGIN — phân loại, gộp biến thể, chọn pet damage và cache mỗi5s.
-function stats.ReadInventory()
-    local now=clock()
-    if petCache and now-petCacheAt<5 then return petCache end
-    local api=statsDependencies()
-    local data=api.save.Get()
-    if not data or type(data.Inventory)~="table" then return nil end
-    local rawPets=data.Inventory.Pet or {}
-    if type(rawPets)~="table" then return nil end
-    local rows,groups,powerGroups={}, {}, {}
-    local counts={Huge=0,Titanic=0,Gargantuan=0}
-    local best,bestPower
-    local scanned=0
-    for _,entry in pairs(table.clone(rawPets)) do
-        scanned+=1
-        if scanned%128==0 then task.wait() end
-        local definition=api.directory[entry.id]
-        if not definition then continue end
-        local amount=validNumber(entry._am) and math.max(0,math.floor(entry._am)) or 1
-        if amount==0 then continue end
-        local kind=definition.gargantuan and "Gargantuan" or definition.titanic and "Titanic"
-            or definition.huge and "Huge" or nil
-        local key=tostring(entry.id)..":"..tostring(entry.pt or 0)..":"..tostring(entry.sh==true)
-        if kind then
-            counts[kind]+=amount
-            local record=groups[key]
-            if not record then
-                local item=api.items.From("Pet",table.clone(entry))
-                record={key=key,name=item:GetName(),icon=item:GetIcon(),kind=kind,amount=0}
-                groups[key]=record
-                rows[#rows+1]=record
-            end
-            record.amount+=amount
-        elseif (definition.exclusiveLevel or 0)==0 then
-            local record=powerGroups[key]
-            if not record then
-                local multiplier=api.constants.DamageMultipliers[entry.pt or 0] or 1
-                if entry.sh==true then multiplier*=api.constants.ShinyDamageMultiplier end
-                record={entry=entry,amount=0,power=api.calc(definition,multiplier),key=key}
-                powerGroups[key]=record
-            end
-            record.amount+=amount
-            if validNumber(record.power) and (not bestPower or record.power>bestPower
-                or (record.power==bestPower and record.key<best.key)) then
-                best,bestPower=record,record.power
-            end
-        end
-    end
-    local order={Gargantuan=1,Titanic=2,Huge=3}
-    table.sort(rows,function(a,b)
-        if order[a.kind]~=order[b.kind] then return order[a.kind]<order[b.kind] end
-        if a.name~=b.name then return a.name<b.name end
-        return a.key<b.key
-    end)
-    if best then
-        local item=api.items.From("Pet",table.clone(best.entry))
-        rows[#rows+1]={key="best:"..best.key,name=item:GetName(),icon=item:GetIcon(),
-            kind="Best damage",amount=best.amount,power=bestPower}
-    end
-    local signature={}
-    for _,row in ipairs(rows) do
-        signature[#signature+1]=row.key.."|"..row.amount.."|"..row.name.."|"..tostring(row.icon)
-    end
-    petCache={rows=rows,counts=counts,signature=table.concat(signature,"\n")}
-    petCacheAt=now
-    for kind,value in pairs(counts) do if base[kind]==nil then base[kind]=value end end
-    return petCache
+-- [ST-PETS] Inventory display disabled; keep a cheap compatibility entry point.
+function stats.ReadInventory()return nil end
+local lastAreaId
+for id,definition in pairs(dir.Zones)do
+    if definition.ZoneNumber==targetArea then lastAreaId=id;break end
 end
--- [ST-PETS] END
+function stats.IsAtLastArea()
+    local data=save.Get()
+    return lastAreaId~=nil and data~=nil and type(data.UnlockedZones)=="table"
+        and data.UnlockedZones[lastAreaId]==true
+end
+
 
 -- ============================================================================
 -- [ST-INFO1] BEGIN — coin/diamond map thường, khu hiện tại, slot và uptime.
 function stats.ReadInfo1()
+    -- Constant-time ownership check: skip currency, slot and inventory readers at the final map.
+    if stats.IsAtLastArea()then return {completed=true,maxZone=targetArea}end
     local api=statsDependencies()
     local data=api.save.Get()
     if not data then return nil end
@@ -1136,40 +1078,12 @@ end
 -- [ST-INFO1] END
 
 -- ============================================================================
--- [ST-INFO2] BEGIN — tổng pet hiếm và tốc độ trứng thực tế, không đếm lượt animation.
-local eggBase,eggBaseAt,lastEggCount
+-- [ST-INFO2] Rank/quest data only. No pet inventory aggregation.
 function stats.ReadInfo2()
-    local inventory=stats.ReadInventory()
-    if not inventory then return nil end
-    local api=statsDependencies()
-    local data=api.save.Get()
-    local now=clock()
-    local hatched=data and data.EggsHatched
-    if validNumber(hatched) then
-        if eggBase==nil then
-            eggBase,eggBaseAt=hatched,now
-        elseif lastEggCount and hatched<lastEggCount then
-            -- Counter reset: đợi đủ một giờ dữ liệu mới, không hiện tốc độ âm.
-            eggBase,eggBaseAt=hatched,now
-        end
-        lastEggCount=hatched
-    end
-    local eggRate
-    if validNumber(hatched) and eggBaseAt and now-eggBaseAt>=3600 then
-        eggRate=(hatched-eggBase)*3600/(now-eggBaseAt)
-    end
-    local out={}
-    out.counts=inventory.counts;out.eggRate=eggRate;out.rates={}
-    for kind,value in pairs(inventory.counts) do
-        local growth=rate(value,kind,now)
-        if growth and growth>0 then out.rates[kind]=growth end
-    end
-    return out
+    return features.RankStatistics.Read()
 end
 function stats.Start()
     stats.ReadInfo1()
-    stats.ReadInventory()
-    stats.ReadInfo2()
 end
 -- [ST-INFO2] END
 end
