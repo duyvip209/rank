@@ -1678,6 +1678,10 @@ local parkedGeometry = {}
 -- Kho cảnh nằm ngoài DataModel: một nơi quản lý các nhánh đã tách và phục hồi.
 local sceneVault = Instance.new("Folder")
 sceneVault.Name = "DuyDuyRankSceneVault"
+sceneVault.Parent = game:GetService("ReplicatedStorage")
+local eggSceneRoots={CustomEggs=true,RenderedEggs=true,ZoneEggs=true,InfinityEggs=true}
+local sceneProxies=setmetatable({}, {__mode="k"})
+local parkedProxies={}
 local sceneInstancing = require(game:GetService("ReplicatedStorage").Library.Client.InstancingCmds)
 local sceneEnterConnection
 local suspendedCallbacks = {}
@@ -2054,7 +2058,10 @@ local function isMapZone(instance)
 end
 local function isRankSceneryRoot(instance)
     local parent=instance.Parent
-    if not parent then return false end
+    if not parent or sceneProxies[instance] then return false end
+    if parent.Name=="__THINGS" and parent.Parent==workspace and eggSceneRoots[instance.Name] then
+        return instance:IsA("Folder") or instance:IsA("Model")
+    end
     -- BreakableFrontend giữ tham chiếu trực tiếp tới particleHost/HUDAdornee.
     -- Cất nguyên object để giữ CFrame/children; không Destroy đối tượng game còn giữ.
     if parent.Name=="__DEBRIS" and parent.Parent==workspace then
@@ -2112,10 +2119,29 @@ local function parkGeometry(instance)
     local ok=pcall(function()instance.Parent=sceneVault end)
     if ok and instance.Parent==sceneVault then
         parkedGeometry[instance]=parent
+        if parent.Name=="__THINGS" and parent.Parent==workspace and eggSceneRoots[instance.Name] then
+            -- Native đã giữ tham chiếu vẫn đọc được root gốc trong storage.
+            -- Giữ đường dẫn để caller tải muộn không mắc WaitForChild vô hạn.
+            local proxy=Instance.new("Folder")
+            proxy.Name=instance.Name
+            sceneProxies[proxy]=true
+            parkedProxies[instance]=proxy
+            proxy.Parent=parent
+        end
         deepMetrics.parked+=1
         return true
     end
     return false
+end
+local function releaseSceneProxy(instance)
+    local proxy=parkedProxies[instance]
+    if not proxy then return end
+    if proxy.Parent then
+        for _,child in ipairs(proxy:GetChildren()) do pcall(function()child.Parent=instance end) end
+        if #proxy:GetChildren()==0 then proxy:Destroy() end
+    end
+    sceneProxies[proxy]=nil
+    parkedProxies[instance]=nil
 end
 local function hasLiveSceneParent(parent)
     -- Một nhánh cha cũng có thể đã được cất. Lần theo parent gốc thay vì
@@ -2130,6 +2156,7 @@ end
 local function restoreGeometry(plotsOnly)
     for instance,parent in pairs(parkedGeometry) do
         if plotsOnly and parent.Name~="Plots" then continue end
+        releaseSceneProxy(instance)
         -- Map/world cũ đã unload: không dựng lại geometry của world đó.
         if instance.Parent==sceneVault then
             if hasLiveSceneParent(parent) then
@@ -2236,6 +2263,11 @@ local function startDeepOptimize()
             if nativeOrb then applyProperties(nativeOrb,orbVisualOverrides) end
             if nativeWorldFX then applyProperties(nativeWorldFX,worldFXOverrides) end
             local now=os.clock()
+            for root,proxy in pairs(parkedProxies) do
+                if root.Parent==sceneVault and proxy.Parent then
+                    for _,child in ipairs(proxy:GetChildren()) do child.Parent=root end
+                end
+            end
             -- Native đặt tên ParticleHost sau khi Parent; DescendantAdded có thể thấy tên cũ.
             -- Sửa các root tải muộn theo nhịp5s, không GetDescendants toàn cảnh.
             local debris=workspace:FindFirstChild("__DEBRIS")
@@ -2295,9 +2327,11 @@ local function startDeepOptimize()
             -- Không giữ geometry của world cũ sau khi map đã được dỡ.
             for instance,parent in pairs(parkedGeometry) do
                 if instance.Parent~=sceneVault then
+                    releaseSceneProxy(instance)
                     -- Native đã Destroy hoặc tự nhận lại object: bỏ tham chiếu của phiên.
                     parkedGeometry[instance]=nil;deepMetrics.parked-=1
                 elseif not hasLiveSceneParent(parent) then
+                    releaseSceneProxy(instance)
                     parkedGeometry[instance]=nil;deepMetrics.parked-=1
                     if instance.Parent==sceneVault then pcall(function()instance:Destroy()end) end
                 end
