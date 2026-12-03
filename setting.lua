@@ -132,11 +132,9 @@ features.FarmInfinityPetSpeed = {
     end,
 }
 
--- Fast Farm dùng đội pet mạnh nhất theo Equip Best.
-local petCmds = require(client.PetCmds)
+-- Auto Tap target cache; pet allocation by Fast Farm has been removed.
 local breakableFrontend = require(client.BreakableFrontend)
 local zoneParentType = require(client.Parent.Types.Breakables).ParentType.Zone
-local fastFarmState
 local targetPool:any={models={},list={},indices={},pending={},connections={},nextScan=0}
 local farmMetrics={scans=0,bulkSends=0,taps=0}
 local function resetTargetPool()
@@ -197,23 +195,6 @@ local function readTarget(model,folder,zone)
     if owner and owner~=player.Name then return nil end
     return uid,data
 end
--- Xếp breaker trong vòng farm hiện tại theo chest và lượng máu.
-local function fastFarmTargets(zone,skipSort)
-    local targets={}
-    local folder=refreshTargetPool(zone)
-    if not folder then return targets end
-    for model in pairs(targetPool.models) do
-        local uid,data=readTarget(model,folder,zone)
-        if not uid then continue end
-        table.insert(targets, { uid = uid, health = data.health, chest = data.class == "Chest" })
-    end
-    if not skipSort then table.sort(targets, function(a, b)
-        if a.chest ~= b.chest then return a.chest end
-        if a.health ~= b.health then return a.health < b.health end
-        return tostring(a.uid) < tostring(b.uid)
-    end) end
-    return targets
-end
 local function fastTapTarget(zone)
     local folder=refreshTargetPool(zone)
     if not folder then return nil end
@@ -225,116 +206,18 @@ local function fastTapTarget(zone)
         if uid then return uid end
     end
     -- Nhiều breaker vừa chết: vẫn tìm hết để không bỏ sót đích hợp lệ.
-    local targets=fastFarmTargets(zone,true)
-    return #targets>0 and targets[math.random(#targets)].uid or nil
-end
-
--- Thu hồi pet còn nhắm vào breaker do Fast Farm gán.
-local function clearFastFarmTargets(pets, assigned)
-    for _, pet in pairs(pets) do
-        local uid = pet.euid and assigned[pet.euid]
-        if uid and pet:GetTargetType() == "Breakable" and pet:GetTargetValue() == uid then
-            pet:ClearTarget()
-        end
-    end
-    table.clear(assigned)
-end
-
--- Gửi cả đội pet theo lô và ưu tiên giữ mục tiêu còn sống.
-local function fastFarmStep(state)
-    local zone = map.IsInDottedBox() and map.GetCurrentZone() or nil
-    local pets = playerPet.GetByPlayer(player) or {}
-    if zone ~= state.zone then
-        clearFastFarmTargets(pets, state.assigned)
-        state.zone = zone
-    end
-    if not zone then
-        if targetPool.folder then resetTargetPool() end
-        return
-    end
-
-    local now = os.clock()
-    if now >= state.nextEquip then
-        petCmds.EquipBest()
-        state.nextEquip = now + 15
-    end
-
-    local targets = fastFarmTargets(zone)
-    if #targets == 0 then
-        clearFastFarmTargets(pets, state.assigned)
-        return
-    end
-
-    local assigned, eligible, counts, idle = {}, {}, {}, {}
-    for _, target in ipairs(targets) do eligible[target.uid] = true end
-    for _, pet in pairs(pets) do
-        local id = pet.euid
-        if id == nil then continue end
-        local uid = state.assigned[id]
-        if uid and eligible[uid] then
-            assigned[id] = uid
-            counts[uid] = (counts[uid] or 0) + 1
-        else
-            table.insert(idle, id)
-        end
-    end
-    for _, id in ipairs(idle) do
-        local best = targets[1].uid
-        for _, target in ipairs(targets) do
-            if (counts[target.uid] or 0) < (counts[best] or 0) then best = target.uid end
-            if not counts[best] then break end
-        end
-        assigned[id] = best
-        counts[best] = (counts[best] or 0) + 1
-    end
-
-    if not next(assigned) then
-        table.clear(state.assigned)
-        return
-    end
-    local changed, mismatch = false, false
-    for id, uid in pairs(assigned) do
-        if state.lastSent[id] ~= uid then
-            changed = true
-            break
-        end
-    end
-    for id in pairs(state.lastSent) do if assigned[id]==nil then changed=true;break end end
-    for _,pet in pairs(pets) do
-        local uid=pet.euid and assigned[pet.euid]
-        if uid and (pet:GetTargetType()~="Breakable" or pet:GetTargetValue()~=uid) then mismatch=true;break end
-    end
-    if (changed or mismatch) and now >= state.nextSend then
-        net.Fire("Breakables_JoinPetBulk", assigned)
-        state.lastSent=table.clone(assigned)
-        farmMetrics.bulkSends+=1
-        state.nextSend = now + 0.25
-    end
-    state.assigned = assigned
-    if not jobs.tap then
-        net.UnreliableFire("Breakables_PlayerDealDamage", targets[1].uid)
-        farmMetrics.taps+=1
+    for model in pairs(targetPool.models)do
+        local uid=readTarget(model,folder,zone)
+        if uid then return uid end
     end
 end
 
--- Bật Fast Farm từ toggle có sẵn trong tab farm.
+-- Compatibility only: old launcher flags are accepted without starting a worker.
 features.FarmFastFarm = {
-    duy = function(on)
-        if on then
-            if fastFarmState then return end
-            local state = { assigned = {}, lastSent={}, nextEquip = 0, nextSend = 0 }
-            fastFarmState = state
-            run("fastFarm", true, 0.2, function() fastFarmStep(state) end)
-        elseif fastFarmState then
-            run("fastFarm", false)
-            local state = fastFarmState
-            fastFarmState = nil
-            clearFastFarmTargets(playerPet.GetByPlayer(player) or {}, state.assigned)
-            if not jobs.tap then resetTargetPool() end
-        end
-    end,
+    duy=function()end,
+    removed=true,
+    metrics=function()return table.clone(farmMetrics)end,
 }
-
 
 -- Tự đánh một breakable ngẫu nhiên trong zone hiện tại.
 features.FarmAutoTap = {
@@ -349,10 +232,9 @@ features.FarmAutoTap = {
                 farmMetrics.taps+=1
             end
         end)
-        if not on and not jobs.fastFarm then resetTargetPool() end
+        if not on then resetTargetPool() end
     end,
 }
-features.FarmFastFarm.metrics=function()return table.clone(farmMetrics)end
 
 
 -- Mở rộng bán kính nhặt orb khi bật toggle.
@@ -3039,7 +2921,7 @@ end
 -- ==================== HATCH FX END ====================
 
 local api={}
-api.Defaults={FarmAutoTap=true,FarmInfinityPetSpeed=true,FarmFastFarm=true,
+api.Defaults={FarmAutoTap=true,FarmInfinityPetSpeed=true,FarmFastFarm=false,
  FarmAutoCollectOrb=true,OptimizeDisableLootBoxes=true,OptimizeDisableObjects=true,
  OptimizeSuper=true,OptimizeFpsLimit=false,AutoOpenGifts=true,AutoClaimFreeGift=true,AutoEquipEnchant=true,
  WebhookEnabled=true,RankWebhookEnabled=true,MailAutoClaim=true,
