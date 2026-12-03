@@ -132,9 +132,11 @@ features.FarmInfinityPetSpeed = {
     end,
 }
 
--- Auto Tap target cache; pet allocation by Fast Farm has been removed.
+-- Fast Farm dùng đội pet mạnh nhất theo Equip Best.
+local petCmds = require(client.PetCmds)
 local breakableFrontend = require(client.BreakableFrontend)
 local zoneParentType = require(client.Parent.Types.Breakables).ParentType.Zone
+local fastFarmState
 local targetPool:any={models={},list={},indices={},pending={},connections={},nextScan=0}
 local farmMetrics={scans=0,bulkSends=0,taps=0}
 local function resetTargetPool()
@@ -195,6 +197,23 @@ local function readTarget(model,folder,zone)
     if owner and owner~=player.Name then return nil end
     return uid,data
 end
+-- Xếp breaker trong vòng farm hiện tại theo chest và lượng máu.
+local function fastFarmTargets(zone,skipSort)
+    local targets={}
+    local folder=refreshTargetPool(zone)
+    if not folder then return targets end
+    for model in pairs(targetPool.models) do
+        local uid,data=readTarget(model,folder,zone)
+        if not uid then continue end
+        table.insert(targets, { uid = uid, health = data.health, chest = data.class == "Chest" })
+    end
+    if not skipSort then table.sort(targets, function(a, b)
+        if a.chest ~= b.chest then return a.chest end
+        if a.health ~= b.health then return a.health < b.health end
+        return tostring(a.uid) < tostring(b.uid)
+    end) end
+    return targets
+end
 local function fastTapTarget(zone)
     local folder=refreshTargetPool(zone)
     if not folder then return nil end
@@ -206,18 +225,116 @@ local function fastTapTarget(zone)
         if uid then return uid end
     end
     -- Nhiều breaker vừa chết: vẫn tìm hết để không bỏ sót đích hợp lệ.
-    for model in pairs(targetPool.models)do
-        local uid=readTarget(model,folder,zone)
-        if uid then return uid end
+    local targets=fastFarmTargets(zone,true)
+    return #targets>0 and targets[math.random(#targets)].uid or nil
+end
+
+-- Thu hồi pet còn nhắm vào breaker do Fast Farm gán.
+local function clearFastFarmTargets(pets, assigned)
+    for _, pet in pairs(pets) do
+        local uid = pet.euid and assigned[pet.euid]
+        if uid and pet:GetTargetType() == "Breakable" and pet:GetTargetValue() == uid then
+            pet:ClearTarget()
+        end
+    end
+    table.clear(assigned)
+end
+
+-- Gửi cả đội pet theo lô và ưu tiên giữ mục tiêu còn sống.
+local function fastFarmStep(state)
+    local zone = map.IsInDottedBox() and map.GetCurrentZone() or nil
+    local pets = playerPet.GetByPlayer(player) or {}
+    if zone ~= state.zone then
+        clearFastFarmTargets(pets, state.assigned)
+        state.zone = zone
+    end
+    if not zone then
+        if targetPool.folder then resetTargetPool() end
+        return
+    end
+
+    local now = os.clock()
+    if now >= state.nextEquip then
+        petCmds.EquipBest()
+        state.nextEquip = now + 15
+    end
+
+    local targets = fastFarmTargets(zone)
+    if #targets == 0 then
+        clearFastFarmTargets(pets, state.assigned)
+        return
+    end
+
+    local assigned, eligible, counts, idle = {}, {}, {}, {}
+    for _, target in ipairs(targets) do eligible[target.uid] = true end
+    for _, pet in pairs(pets) do
+        local id = pet.euid
+        if id == nil then continue end
+        local uid = state.assigned[id]
+        if uid and eligible[uid] then
+            assigned[id] = uid
+            counts[uid] = (counts[uid] or 0) + 1
+        else
+            table.insert(idle, id)
+        end
+    end
+    for _, id in ipairs(idle) do
+        local best = targets[1].uid
+        for _, target in ipairs(targets) do
+            if (counts[target.uid] or 0) < (counts[best] or 0) then best = target.uid end
+            if not counts[best] then break end
+        end
+        assigned[id] = best
+        counts[best] = (counts[best] or 0) + 1
+    end
+
+    if not next(assigned) then
+        table.clear(state.assigned)
+        return
+    end
+    local changed, mismatch = false, false
+    for id, uid in pairs(assigned) do
+        if state.lastSent[id] ~= uid then
+            changed = true
+            break
+        end
+    end
+    for id in pairs(state.lastSent) do if assigned[id]==nil then changed=true;break end end
+    for _,pet in pairs(pets) do
+        local uid=pet.euid and assigned[pet.euid]
+        if uid and (pet:GetTargetType()~="Breakable" or pet:GetTargetValue()~=uid) then mismatch=true;break end
+    end
+    if (changed or mismatch) and now >= state.nextSend then
+        net.Fire("Breakables_JoinPetBulk", assigned)
+        state.lastSent=table.clone(assigned)
+        farmMetrics.bulkSends+=1
+        state.nextSend = now + 0.25
+    end
+    state.assigned = assigned
+    if not jobs.tap then
+        net.UnreliableFire("Breakables_PlayerDealDamage", targets[1].uid)
+        farmMetrics.taps+=1
     end
 end
 
--- Compatibility only: old launcher flags are accepted without starting a worker.
+-- Bật Fast Farm từ toggle có sẵn trong tab farm.
 features.FarmFastFarm = {
-    duy=function()end,
-    removed=true,
-    metrics=function()return table.clone(farmMetrics)end,
+    duy = function(on)
+        if on then
+            if fastFarmState then return end
+            local state = { assigned = {}, lastSent={}, nextEquip = 0, nextSend = 0 }
+            fastFarmState = state
+            run("fastFarm", true, 0.2, function() fastFarmStep(state) end)
+        elseif fastFarmState then
+            run("fastFarm", false)
+            local state = fastFarmState
+            fastFarmState = nil
+            clearFastFarmTargets(playerPet.GetByPlayer(player) or {}, state.assigned)
+            if not jobs.tap then resetTargetPool() end
+        end
+    end,
 }
+
 
 -- Tự đánh một breakable ngẫu nhiên trong zone hiện tại.
 features.FarmAutoTap = {
@@ -232,10 +349,24 @@ features.FarmAutoTap = {
                 farmMetrics.taps+=1
             end
         end)
-        if not on then resetTargetPool() end
+        if not on and not jobs.fastFarm then resetTargetPool() end
     end,
 }
+features.FarmFastFarm.metrics=function()return table.clone(farmMetrics)end
 
+
+-- Thử mua area kế tiếp mỗi 5 giây.
+features.FarmAutoBuyNextArea = {
+    duy = function(on)
+        run("buy", on, 5, function()
+            -- Game lấy khu cao nhất đã mở rồi cộng 1.
+            local _, nextZone = zones.GetNextZone()
+            if nextZone then
+                net.Invoke("Zones_RequestPurchase", nextZone._id)
+            end
+        end)
+    end,
+}
 
 -- Mở rộng bán kính nhặt orb khi bật toggle.
 features.FarmAutoCollectOrb = {
@@ -282,6 +413,73 @@ session.done=session.done or {}
 session.skipped=session.skipped or {}
 environment.DuyDuyRankAreaProgress=session
 local navigation={buy=false,area=false,status="idle",nextSend=0}
+-- [RANK-SUPPORT] One attempt per gate request, 1.5s later; no active-buff checks.
+local supportJobs,toyJobs={},{}
+local function stackUID(data,category,id)
+    local inventory=data and data.Inventory
+    local items=(inventory and inventory[category])or(data and data[category])or {}
+    for uid,item in pairs(items)do
+        if item.id==id and not item._lk and (item._am or 1)>0 then return uid end
+    end
+end
+local function coinPotionUID(data)
+    local items=data and data.Inventory and data.Inventory.Potion or data and data.Potion or {}
+    local best,tier
+    for uid,item in pairs(items)do
+        if item.id=="Coins"and not item._lk and (item._am or 1)>0
+            and (not tier or (item.tn or 0)>tier)then best,tier=uid,item.tn or 0 end
+    end
+    return best
+end
+local function cancelSupport()
+    for ticket in pairs(supportJobs)do pcall(task.cancel,ticket.thread)end
+    table.clear(supportJobs)
+end
+local function scheduleMapSupport()
+    local ticket={}
+    supportJobs[ticket]=true
+    ticket.thread=task.delay(1.5,function()
+        if not navigation.buy then supportJobs[ticket]=nil;return end
+        local data=save.Get()
+        local sprinkler=stackUID(data,"Misc","Breakable Sprinkler")
+        local flagId="Coins Flag"
+        local flag=stackUID(data,"Misc",flagId)
+        if not flag then flagId="Fortune Flag";flag=stackUID(data,"Misc",flagId)end
+        local potion=coinPotionUID(data)
+        local function attempt(method,...)
+            local args=table.pack(...)
+            local child={}
+            supportJobs[child]=true
+            child.thread=task.defer(function()
+                if navigation.buy then pcall(method,table.unpack(args,1,args.n))end
+                supportJobs[child]=nil
+            end)
+        end
+        if sprinkler then attempt(net.Invoke,"Sprinklers: Consume","Breakable Sprinkler",sprinkler,1)end
+        if flag then attempt(net.Invoke,"FlexibleFlags_Consume",flagId,flag,1)end
+        if potion then attempt(net.Fire,"Potions: Consume",potion,1)end
+        supportJobs[ticket]=nil
+    end)
+end
+features.RankFarmSupport={
+    StartToys=function()
+        for _,remote in ipairs({"SqueakyToy_Consume","ToyBone_Consume","ToyBall_Consume"})do
+            local ticket={}
+            toyJobs[ticket]=true
+            ticket.thread=task.defer(function()
+                pcall(net.Invoke,remote,1)
+                toyJobs[ticket]=nil
+            end)
+        end
+    end,
+    Stop=function()
+        cancelSupport()
+        for ticket in pairs(toyJobs)do pcall(task.cancel,ticket.thread)end
+        table.clear(toyJobs)
+    end,
+}
+-- [RANK-SUPPORT] END
+
 local function validNumber(n)return type(n)=="number"and n==n and math.abs(n)<math.huge end
 local function petAmount(data)
     local inventory=data and data.Inventory and data.Inventory.Pet
@@ -366,7 +564,7 @@ local function progressStep()
     if not data or not world then return 1 end
     local rebirth=data.Rebirths or 0
     if session.rebirth~=rebirth then
-        session.rebirth=rebirth;session.done={};session.skipped={};session.pending=nil;session.purchase=nil
+        session.rebirth=rebirth;cancelSupport();session.done={};session.skipped={};session.pending=nil;session.purchase=nil
         navigation.arrival=nil;navigation.nextNative=nil
     end
     if session.pending then
@@ -463,6 +661,7 @@ local function progressStep()
     if not navigation.buy or worlds.GetWorldNumber()~=world or zones.Owns(nextZone.id)then return 0.5 end
     session.purchase={id=nextZone.id,untilAt=os.clock()+12}
     navigation.nextSend=os.clock()+3
+    scheduleMapSupport()
     local ok,accepted,message=pcall(net.Invoke,"Zones_RequestPurchase",nextZone.id)
     if ok and accepted==false then
         session.purchase=nil;navigation.nextSend=os.clock()+5
@@ -505,7 +704,7 @@ end)
 features.FarmAutoBuyNextArea = {
     duy=function(on)
         navigation.buy=on==true
-        if not navigation.buy then navigation.arrival=nil;navigation.hatchZone=nil end
+        if not navigation.buy then navigation.arrival=nil;navigation.hatchZone=nil;cancelSupport()end
         run("buy",on,0.25,progressStep)
     end,
     status=function()return navigation.status,navigation.zone end,
@@ -617,92 +816,42 @@ local selectedGifts = {}
 local openingGifts = false
 local giftJob
 
--- Automatic / Tự nhận quà online
-features.AutoClaimFreeGift = {
-    duy = function(on)
-        if job then task.cancel(job); job = nil end
+-- [FIXED-GIFTS] Fixed IDs; no Workspace or inventory quantity polling.
+local FREE_GIFT_INTERVAL=5
+local GIFT_OPEN_INTERVAL=2
+local freeGiftIDs={}
+for _,gift in pairs(dir.FreeGifts)do freeGiftIDs[#freeGiftIDs+1]=gift.Id end
+table.sort(freeGiftIDs,function(a,b)return tostring(a)<tostring(b)end)
+local selectedGiftIDs={}
+features.AutoClaimFreeGift={
+    duy=function(on)
+        if job then task.cancel(job);job=nil end
         if not on then return end
-
-        job = task.defer(function()
+        job=task.defer(function()
+            local cursor=1
             while true do
-                local data = save.Get()
-                if data then
-                    for _, gift in pairs(dir.FreeGifts) do
-                        if gift.WaitTime <= data.FreeGiftsTime
-                            and not table.find(data.FreeGiftsRedeemed, gift.Id) then
-                            pcall(net.Invoke, "Redeem Free Gift", gift.Id)
-                            break
-                        end
-                    end
+                if #freeGiftIDs>0 then
+                    pcall(net.Invoke,"Redeem Free Gift",freeGiftIDs[cursor])
+                    cursor=cursor%#freeGiftIDs+1
                 end
-                task.wait(3)
+                task.wait(FREE_GIFT_INTERVAL)
             end
         end)
     end,
 }
-
--- Automatic / Mở hết từng loại quà đã chọn.
--- Đếm số lượng còn lại của từng loại quà đã chọn.
-local function readGiftAmounts()
-    local data = save.Get()
-    if not data then return nil end
-    local misc = data.Misc or (data.Inventory and data.Inventory.Misc)
-    if type(misc) ~= "table" then return nil end
-
-    local amounts = {}
-    for _, item in pairs(misc) do
-        if selectedGifts[item.id] then
-            amounts[item.id] = (amounts[item.id] or 0) + (item._am or 1)
-        end
-    end
-    return amounts
-end
-
--- Mở từng món cho tới khi hết loại quà đang xử lý.
 local function openSelectedGifts()
-    local current
-    local retryDelay = 0.25
+    local cursor=1
     while openingGifts do
-        local amounts = readGiftAmounts()
-        if amounts then
-            if not current or not amounts[current] or amounts[current] <= 0 then
-                current = nil
-                for _, name in ipairs(giftOrder) do
-                    local id = giftByName[name] and giftByName[name].id or name
-                    if (amounts[id] or 0) > 0 then
-                        current = id
-                        retryDelay = 0.25
-                        break
-                    end
-                end
-            end
-
-            if current then
-                local before = amounts[current]
-                local ok, success, reason = pcall(net.Invoke, "GiftBag_Open", current, 1)
-                if ok and success then
-                    retryDelay = 0.25
-                    -- Chờ inventory xác nhận để lần kế tiếp đọc đúng số quà còn lại.
-                    while openingGifts and selectedGifts[current] do
-                        local live = readGiftAmounts()
-                        if live and (live[current] or 0) < before then break end
-                        task.wait(0.15)
-                    end
-                else
-                    local message = tostring((ok and reason or (not ok and success)) or ""):lower()
-                    local seconds = tonumber(message:match("([%d.]+)%s*second")) or 0
-                    retryDelay = math.max(seconds, math.min(retryDelay * 2, 30))
-                    task.wait(retryDelay)
-                end
-            else
-                task.wait(2)
-            end
-        else
-            task.wait(2)
+        local count=#selectedGiftIDs
+        if count>0 then
+            if cursor>count then cursor=1 end
+            pcall(net.Invoke,"GiftBag_Open",selectedGiftIDs[cursor],1)
+            cursor=cursor%count+1
         end
+        task.wait(GIFT_OPEN_INTERVAL)
     end
-    giftJob = nil
 end
+-- [FIXED-GIFTS] END
 
 -- Xuất tính năng tự mở quà cho tab Automatic.
 features.AutoOpenGifts = {
@@ -715,17 +864,18 @@ features.AutoOpenGifts = {
     end,
     getOptions = function() return table.clone(giftOrder) end,
     setSelection = function(values)
-        selectedGifts = {}
-        for _, name in ipairs(values or {}) do
-            local id = giftByName[name] and giftByName[name].id or name
-            selectedGifts[id] = true
+        selectedGifts = {};selectedGiftIDs={}
+        for _,name in ipairs(values or {})do
+            local id=giftByName[name]and giftByName[name].id or name
+            if id~=""and not selectedGifts[id]then
+                selectedGifts[id]=true;selectedGiftIDs[#selectedGiftIDs+1]=id
+            end
         end
     end,
     duy = function(on)
-        openingGifts = on
-        if on and not giftJob then
-            giftJob = task.defer(openSelectedGifts)
-        end
+        openingGifts=on==true
+        if giftJob then pcall(task.cancel,giftJob);giftJob=nil end
+        if openingGifts then giftJob=task.defer(openSelectedGifts)end
     end,
 }
 
@@ -2997,6 +3147,7 @@ local function suppressGameUI(on)
  uiAddedConnection=pg.ChildAdded:Connect(hide)
 end
 function api.Stop()
+ if all.RankFarmSupport then all.RankFarmSupport.Stop()end
  if fastHatchStop then fastHatchStop();fastHatchStop=nil end
  if antiAfkStop then antiAfkStop();antiAfkStop=nil end
  restoreGameUI()
@@ -3052,6 +3203,7 @@ function api.Configure(config,gui)
  all.RankBackground={duy=function(on)api.SetRankMode(on)end}
  startAntiAfk()
  startFastHatch()
+ all.RankFarmSupport.StartToys()
  return all
 end
 return api
