@@ -2856,24 +2856,10 @@ local hidden=setmetatable({},{__mode="k"})
 local uiConnections={}
 local uiAddedConnection
 local protectedGui
--- [RANK-CORE-UI] Super xóa UI gốc; rejoin mới khôi phục các Instance đã Destroy.
+-- [RANK-CORE-UI] Chỉ ẩn UI gốc bằng StarterGui; không truy cập/xóa CoreGui.
 local coreStates={}
 local topbarState
-local coreAddedConnection
-local coreCleanupGeneration=0
-local function clearCoreObject(object)
- if protectedGui and (object==protectedGui or object:IsDescendantOf(protectedGui)) then return end
- if protectedGui and protectedGui:IsDescendantOf(object) then
-  -- Giữ đường dẫn tới stats, chỉ dọn những nhánh khác.
-  for _,child in ipairs(object:GetChildren()) do clearCoreObject(child) end
-  return
- end
- local ok,problem=pcall(function()object:Destroy()end)
- if not ok then warn("[Super Optimize] Không xóa được CoreGui child: "..tostring(problem)) end
-end
 local function restoreCoreUI(reveal)
- coreCleanupGeneration+=1
- if coreAddedConnection then coreAddedConnection:Disconnect();coreAddedConnection=nil end
  local starter=game:GetService("StarterGui")
  for kind,enabled in pairs(coreStates) do pcall(function()starter:SetCoreGuiEnabled(kind,enabled)end) end
  table.clear(coreStates)
@@ -2894,35 +2880,6 @@ local function suppressCoreUI()
  if ok and type(value)=="boolean" then
   topbarState=value
   pcall(function()starter:SetCore("TopbarEnabled",false)end)
- end
- local gotCore,core=pcall(function()return game:GetService("CoreGui")end)
- if not gotCore or typeof(core)~="Instance" then
-  gotCore,core=pcall(function()return game:FindFirstChildOfClass("CoreGui")end)
- end
- if not gotCore or typeof(core)~="Instance" then
-  warn("[Super Optimize] Executor không cung cấp CoreGui; bỏ qua xóa CoreGui, tiếp tục rank.")
-  return
- end
- coreCleanupGeneration+=1
- local generation=coreCleanupGeneration
- local setupOK,setupError=pcall(function()
- coreAddedConnection=core.DescendantAdded:Connect(function(object)
-  if protectedGui and (object==protectedGui or object:IsDescendantOf(protectedGui)) then return end
-  task.defer(function()
-   if generation~=coreCleanupGeneration then return end
-   pcall(function()
-    if not object:IsDescendantOf(core) then return end
-    local parent=object.Parent
-    if parent==core or (protectedGui and parent and protectedGui:IsDescendantOf(parent)) then clearCoreObject(object) end
-   end)
-  end)
- end)
- for _,object in ipairs(core:GetChildren()) do clearCoreObject(object) end
- end)
- if not setupOK then
-  coreCleanupGeneration+=1
-  if coreAddedConnection then coreAddedConnection:Disconnect();coreAddedConnection=nil end
-  warn("[Super Optimize] CoreGui không truy cập được; tiếp tục rank: "..tostring(setupError))
  end
 end
 local function restoreGameUI()
