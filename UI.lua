@@ -223,9 +223,31 @@ local function loadModule(name,providedSource)
 end
 local featureChunk=loadModule("rank.lua",state and state.rankSource)
 local settingChunk=loadModule("setting.lua",state and state.settingSource)
+-- Pure data: validate before stopping the previous run.
+local areaChunk=loadModule("area_data.lua",state and state.areaSource)
+local areaData=areaChunk()
+assert(type(areaData)=="table","area_data.lua must return zone data")
+for n=1,279 do
+    local row=assert(areaData[n],"area_data.lua missing zone "..n)
+    assert(type(row)=="table"and type(row.coords)=="table"and (#row.coords==1 or #row.coords==2),
+        "Invalid coordinates at zone "..n)
+    for _,point in ipairs(row.coords)do
+        assert(type(point)=="table"and #point==3,"Invalid point at zone "..n)
+        for _,value in ipairs(point)do
+            assert(type(value)=="number"and value==value and math.abs(value)<math.huge,
+                "Invalid coordinate at zone "..n)
+        end
+    end
+    assert(type(row.price)=="number"and row.price==row.price and row.price>=0 and row.price<math.huge,
+        "Invalid gate price at zone "..n)
+    assert(type(row.currency)=="string"and row.currency~="","Invalid currency at zone "..n)
+    assert(row.noEgg==true or (type(row.eggId)=="string"and row.eggId~=""
+        and type(row.eggPrice)=="number"and row.eggPrice>0 and row.eggPrice<math.huge),
+        "Invalid egg data at zone "..n)
+end
 local previous=env.DuyDuyRankController
 if previous and previous.Stop then previous.Stop() end
-local features=featureChunk(scriptStartedAt)
+local features=featureChunk(scriptStartedAt,areaData)
 assert(type(features)=="table" and type(features.Stop)=="function" and features.AutoRank
     and features.RankStatistics and features.Statistics,"rank.lua must return rank features and statistics")
 local savedControls=loadConfig()
@@ -251,7 +273,7 @@ local rankFeatures=features
 
 -- [UI-BACKGROUND] Khởi tạo setting và đăng ký nền; không chứa nút hay xử lý quest.
 local function configureBackground(registerBackground)
-    settings=settingChunk()
+    settings=settingChunk(areaData)
     assert(type(settings)=="table" and type(settings.Configure)=="function"
      and type(settings.Stop)=="function" and type(settings.Defaults)=="table",
      "setting.lua must return Configure, Stop and Defaults")
