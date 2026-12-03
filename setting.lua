@@ -1671,6 +1671,9 @@ local deepJob
 local nativeVariables
 local nativeOrb
 local orbVisualOverrides
+local nativeWorldFX
+local worldFXOverrides
+local pendingCosmetics=setmetatable({}, {__mode="k"})
 local parkedGeometry = {}
 -- Kho cảnh nằm ngoài DataModel: một nơi quản lý các nhánh đã tách và phục hồi.
 local sceneVault = Instance.new("Folder")
@@ -1679,6 +1682,8 @@ local sceneInstancing = require(game:GetService("ReplicatedStorage").Library.Cli
 local sceneEnterConnection
 local suspendedCallbacks = {}
 local deepMetrics = {parked=0, suspended=0}
+deepMetrics.blockedWorldFX=0
+deepMetrics.expiredCosmetics=0
 
 -- Giữ cây dữ liệu và vùng tương tác; tách cảnh khỏi Workspace khi Super bật.
 local states = {
@@ -1862,7 +1867,17 @@ local hiddenTexture = {Transparency=1}
 local hiddenSky = {CelestialBodiesShown=false, StarCount=0}
 local hiddenAtmosphere = {Density=0, Haze=0, Glare=0}
 local hiddenParticles = {Enabled=false, Transparency=invisibleParticles}
+local hiddenPortalParticles = {Rate=0, Transparency=invisibleParticles}
 local hiddenEffect = {Enabled=false}
+local function isPortalParticle(instance)
+    if not instance:IsA("ParticleEmitter") or instance.Name~="sparkles" then return false end
+    local portal=instance.Parent
+    local teleports=portal and portal.Parent
+    local model=teleports and teleports.Parent
+    local instances=model and model.Parent
+    return teleports~=nil and teleports.Name=="Teleports" and instances~=nil
+        and instances.Name=="Instances" and instances.Parent==workspace:FindFirstChild("__THINGS")
+end
 local function getHiddenProperties(instance)
     if instance:IsA("BasePart") then
         return states.super and hiddenSuperPart or hiddenPart
@@ -1873,6 +1888,9 @@ local function getHiddenProperties(instance)
     elseif instance:IsA("Atmosphere") then
         return hiddenAtmosphere
     elseif instance:IsA("ParticleEmitter") then
+        -- Native Instance Portals dùng Enabled biểu thị cổng dùng được.
+        -- Rate=0 chặn hạt mà không tranh bật/tắt với vòng cập nhật của game.
+        if states.super and isPortalParticle(instance) then return hiddenPortalParticles end
         return hiddenParticles
     elseif instance:IsA("Trail")
         or instance:IsA("Beam") or instance:IsA("BillboardGui")
@@ -1958,6 +1976,18 @@ local function guardReactivatedEffect(instance)
     setLocalHidden(instance,true)
 end
 
+-- Chỉ nhận host chữ thưởng/sát thương đã xác minh từ WorldFX; không dọn cả __DEBRIS.
+local function trackCosmeticHost(instance)
+    local root=instance:IsA("BillboardGui") and instance.Parent or instance
+    if not root or root.Name~="RewardBillboard" or not root:IsA("BasePart") then return end
+    local debris=root.Parent
+    if debris and debris.Name=="__DEBRIS" and debris.Parent==workspace
+        and root.Anchored and not root.CanCollide
+        and root:FindFirstChildWhichIsA("BillboardGui") then
+        if not pendingCosmetics[root] then pendingCosmetics[root]=os.clock() end
+    end
+end
+
 -- Nhận diện các instance thuộc nhóm hiệu ứng hiển thị.
 local function isWorldEffect(instance)
     return instance:IsA("BillboardGui") or instance:IsA("SurfaceGui")
@@ -2025,6 +2055,12 @@ end
 local function isRankSceneryRoot(instance)
     local parent=instance.Parent
     if not parent then return false end
+    -- BreakableFrontend giữ tham chiếu trực tiếp tới particleHost/HUDAdornee.
+    -- Cất nguyên object để giữ CFrame/children; không Destroy đối tượng game còn giữ.
+    if parent.Name=="__DEBRIS" and parent.Parent==workspace then
+        return instance:IsA("BasePart") and instance.Name:match("^ParticleHost_%d+$")~=nil
+            and instance.Anchored and not instance.CanCollide
+    end
     if isMapZone(parent) then return not requiredZoneBranches[instance.Name] end
     if (parent.Name=="PARTS" or parent.Name=="PARTS_LOD") and isMapZone(parent.Parent) then
         return not requiredSceneryChildren[instance.Name]
@@ -2156,6 +2192,8 @@ local function stopDeepOptimize()
     table.clear(watchedEffects)
     if nativeVariables then applyProperties(nativeVariables,{}) end
     if nativeOrb then applyProperties(nativeOrb,{}) end
+    if nativeWorldFX then applyProperties(nativeWorldFX,{}) end
+    table.clear(pendingCosmetics)
     deepMetrics.nativePotato=false
 end
 local function startDeepOptimize()
@@ -2169,6 +2207,18 @@ local function startDeepOptimize()
             return require(game:GetService("ReplicatedStorage").Library.Variables)
         end)
         if ok and type(value)=="table" then nativeVariables=value end
+        local fxOK,fx=pcall(function()
+            return require(game:GetService("ReplicatedStorage").Library.Client.WorldFX)
+        end)
+        if fxOK and type(fx)=="table" then
+            nativeWorldFX=fx
+            local function skipWorldFX()deepMetrics.blockedWorldFX+=1 end
+            worldFXOverrides={}
+            -- v639: chỉ tạo Billboard/Tween, không gửi network hay cấp tiền/vật phẩm.
+            for _,name in ipairs({"AddCurrency","Damage","RewardBillboard","Poof","SmallPuff"}) do
+                if type(fx[name])=="function" then worldFXOverrides[name]=skipWorldFX end
+            end
+        end
         local orbOK,orbClass=pcall(function()
             return require(game:GetService("ReplicatedStorage").Library.Client.OrbCmds.Orb)
         end)
@@ -2184,6 +2234,35 @@ local function startDeepOptimize()
         end
         while controller.active and states.super do
             if nativeOrb then applyProperties(nativeOrb,orbVisualOverrides) end
+            if nativeWorldFX then applyProperties(nativeWorldFX,worldFXOverrides) end
+            local now=os.clock()
+            -- Native đặt tên ParticleHost sau khi Parent; DescendantAdded có thể thấy tên cũ.
+            -- Sửa các root tải muộn theo nhịp5s, không GetDescendants toàn cảnh.
+            local debris=workspace:FindFirstChild("__DEBRIS")
+            if debris then for _,host in ipairs(debris:GetChildren()) do
+                if host.Name:match("^ParticleHost_%d+$") then parkGeometry(host) end
+            end end
+            local things=workspace:FindFirstChild("__THINGS")
+            local portals=things and things:FindFirstChild("Instances")
+            if portals then for _,model in ipairs(portals:GetChildren()) do
+                local teleports=model:FindFirstChild("Teleports")
+                if teleports then for _,portal in ipairs(teleports:GetChildren()) do
+                    local emitter=portal:FindFirstChild("sparkles")
+                    if emitter and isPortalParticle(emitter) then
+                        if emitter.Rate~=0 then emitter:Clear() end
+                        applyProperties(emitter,hiddenPortalParticles)
+                    end
+                end end
+            end end
+            for host,created in pairs(pendingCosmetics) do
+                if not host:IsDescendantOf(workspace) then pendingCosmetics[host]=nil
+                elseif now-created>=10 then
+                    pendingCosmetics[host]=nil
+                    if host.Name=="RewardBillboard" and host.Anchored and not host.CanCollide then
+                        host:Destroy();deepMetrics.expiredCosmetics+=1
+                    end
+                end
+            end
             -- Chỉ nhân vật local được giữ để di chuyển, farm và nhận dữ liệu.
             -- Nhịp chậm còn bắt được Character đã Parent trước khi Player.Character cập nhật.
             for _,player in ipairs(players:GetPlayers()) do
@@ -2322,6 +2401,7 @@ end
 local function processOne(instance)
     -- Lighting có bộ thuộc tính toàn cục riêng, không phục hồi trong lượt quét cảnh.
     if instance == lighting then return false end
+    if states.super then trackCosmeticHost(instance) end
     if parkGeometry(instance) then return true end
     if not originals[instance] and not hasVisualProperties(instance) then return false end
     if states.objects and not states.super and instance:IsA("BasePart") then
@@ -2331,7 +2411,7 @@ local function processOne(instance)
     setLocalHidden(instance, shouldHide(instance))
     if states.super and isWorldEffect(instance) then
         local ok=readProperty(instance,"Enabled")
-        if ok then watchedEffects[instance]=true end
+        if ok and not isPortalParticle(instance) then watchedEffects[instance]=true end
     end
     return false
 end
