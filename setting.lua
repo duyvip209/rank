@@ -3,6 +3,8 @@
 -- FARM / AUTOMATIC / MAIL / WEBHOOK / OPTIMIZE: logic nền đóng gói độc lập.
 -- Defaults / SetRankMode / Configure / Stop đặt cuối; anti-AFK luôn bật khi Configure.
 -- Chức năng nền độc lập; không tải mã từ tài khoản khác.
+local areaData = ... -- Pure data supplied once by UI.lua / area_data.lua.
+assert(type(areaData)=="table","Load settings with area_data.lua")
 local resolveItemList=(function()
 -- Chuẩn hóa danh sách launcher theo ID/tên trong Directory; không chạy worker.
 local roman = {I=1, II=2, III=3, IV=4, V=5, VI=6, VII=7, VIII=8, IX=9, X=10, XI=11, XII=12}
@@ -92,6 +94,7 @@ local function run(key, on, delay, step)
     end
     if on then
         jobs[key] = task.defer(function()
+            local failures,lastError,nextReport=0,nil,0
             while true do
                 if (key=="buy" or key=="petSlot" or key=="eggSlot") and instancing.GetInstanceID()~=nil then
                     task.wait(delay)
@@ -99,7 +102,18 @@ local function run(key, on, delay, step)
                 end
                 local ok, more = pcall(step)
                 if ok and more == false then break end
-                task.wait(type(more) == "number" and more or delay)
+                if ok then
+                    failures=0;lastError=nil
+                    task.wait(type(more)=="number" and more or delay)
+                else
+                    failures+=1
+                    local message=tostring(more)
+                    if message~=lastError or os.clock()>=nextReport then
+                        warn("[Farm / "..key.."] Retry: "..message)
+                        lastError=message;nextReport=os.clock()+30
+                    end
+                    task.wait(math.min(10,failures))
+                end
             end
             jobs[key] = nil
         end)
@@ -123,36 +137,45 @@ local petCmds = require(client.PetCmds)
 local breakableFrontend = require(client.BreakableFrontend)
 local zoneParentType = require(client.Parent.Types.Breakables).ParentType.Zone
 local fastFarmState
-local targetPool:any={models={},pending={},connections={},nextScan=0}
+local targetPool:any={models={},list={},indices={},pending={},connections={},nextScan=0}
 local farmMetrics={scans=0,bulkSends=0,taps=0}
 local function resetTargetPool()
     for _,connection in ipairs(targetPool.connections) do connection:Disconnect() end
-    targetPool={models={},pending={},connections={},nextScan=0}
+    targetPool={models={},list={},indices={},pending={},connections={},nextScan=0}
+end
+local function removeTarget(model)
+    targetPool.models[model]=nil;targetPool.pending[model]=nil
+    local index=targetPool.indices[model]
+    if not index then return end
+    local last=table.remove(targetPool.list)
+    targetPool.indices[model]=nil
+    if index<=#targetPool.list then
+        targetPool.list[index]=last;targetPool.indices[last]=index
+    end
 end
 local function includeTarget(model)
     local parentType,parentId=model:GetAttribute("ParentType"),model:GetAttribute("ParentID")
     if parentType==nil or parentId==nil then targetPool.pending[model]=true
-    elseif parentType==zoneParentType and parentId==targetPool.zone then targetPool.models[model]=true end
+    elseif parentType==zoneParentType and parentId==targetPool.zone and not targetPool.models[model] then
+        targetPool.models[model]=true
+        table.insert(targetPool.list,model);targetPool.indices[model]=#targetPool.list
+    end
 end
 
--- Xếp breaker trong vòng farm hiện tại theo chest và lượng máu.
-local function fastFarmTargets(zone,skipSort)
+local function refreshTargetPool(zone)
     local things = workspace:FindFirstChild("__THINGS")
     local folder = things and things:FindFirstChild("Breakables")
-    local targets = {}
     if not folder then
         if targetPool.folder then resetTargetPool() end
-        return targets
+        return nil
     end
     if targetPool.folder~=folder or targetPool.zone~=zone then
         resetTargetPool();targetPool.folder=folder;targetPool.zone=zone
-        targetPool.connections={folder.ChildAdded:Connect(includeTarget),folder.ChildRemoved:Connect(function(model)
-            targetPool.models[model]=nil;targetPool.pending[model]=nil
-        end)}
+        targetPool.connections={folder.ChildAdded:Connect(includeTarget),folder.ChildRemoved:Connect(removeTarget)}
     end
     if os.clock()>=targetPool.nextScan then
         targetPool.nextScan=os.clock()+2;farmMetrics.scans+=1
-        table.clear(targetPool.models);table.clear(targetPool.pending)
+        table.clear(targetPool.models);table.clear(targetPool.list);table.clear(targetPool.indices);table.clear(targetPool.pending)
         for _,model in ipairs(folder:GetChildren()) do includeTarget(model) end
     end
     for model in pairs(targetPool.pending) do
@@ -162,17 +185,26 @@ local function fastFarmTargets(zone,skipSort)
             if model.Parent==folder then includeTarget(model) end
         end
     end
+    return folder
+end
+local function readTarget(model,folder,zone)
+    if model.Parent~=folder then removeTarget(model);return nil end
+    if model:GetAttribute("ParentType")~=zoneParentType or model:GetAttribute("ParentID")~=zone then return nil end
+    local uid=model:GetAttribute("BreakableUID")
+    local data=uid and breakableFrontend.Get(uid)
+    if not data or data.health<=0 or data.disableDamage then return nil end
+    local owner=data.modifier and data.modifier.Owner
+    if owner and owner~=player.Name then return nil end
+    return uid,data
+end
+-- Xếp breaker trong vòng farm hiện tại theo chest và lượng máu.
+local function fastFarmTargets(zone,skipSort)
+    local targets={}
+    local folder=refreshTargetPool(zone)
+    if not folder then return targets end
     for model in pairs(targetPool.models) do
-        if model.Parent~=folder then targetPool.models[model]=nil;continue end
-        if model:GetAttribute("ParentType") ~= zoneParentType or model:GetAttribute("ParentID") ~= zone then
-            continue
-        end
-        local uid = model:GetAttribute("BreakableUID")
-        local data = uid and breakableFrontend.Get(uid)
-        if not data or data.health <= 0 or data.disableDamage then continue end
-        local owner = data.modifier and data.modifier.Owner
-        if owner and owner ~= player.Name then continue end
-
+        local uid,data=readTarget(model,folder,zone)
+        if not uid then continue end
         table.insert(targets, { uid = uid, health = data.health, chest = data.class == "Chest" })
     end
     if not skipSort then table.sort(targets, function(a, b)
@@ -181,6 +213,20 @@ local function fastFarmTargets(zone,skipSort)
         return tostring(a.uid) < tostring(b.uid)
     end) end
     return targets
+end
+local function fastTapTarget(zone)
+    local folder=refreshTargetPool(zone)
+    if not folder then return nil end
+    -- Tap chỉ cần một đích: không dựng/sắp cả danh sách ở nhịp0.08s.
+    for _=1,8 do
+        local count=#targetPool.list
+        if count==0 then return nil end
+        local uid=readTarget(targetPool.list[math.random(count)],folder,zone)
+        if uid then return uid end
+    end
+    -- Nhiều breaker vừa chết: vẫn tìm hết để không bỏ sót đích hợp lệ.
+    local targets=fastFarmTargets(zone,true)
+    return #targets>0 and targets[math.random(#targets)].uid or nil
 end
 
 -- Thu hồi pet còn nhắm vào breaker do Fast Farm gán.
@@ -297,9 +343,9 @@ features.FarmAutoTap = {
             local zone = map.GetCurrentZone()
             if not zone then return end
 
-            local targets=fastFarmTargets(zone,true)
-            if #targets > 0 then
-                net.UnreliableFire("Breakables_PlayerDealDamage", targets[math.random(#targets)].uid)
+            local uid=fastTapTarget(zone)
+            if uid then
+                net.UnreliableFire("Breakables_PlayerDealDamage", uid)
                 farmMetrics.taps+=1
             end
         end)
@@ -308,19 +354,6 @@ features.FarmAutoTap = {
 }
 features.FarmFastFarm.metrics=function()return table.clone(farmMetrics)end
 
-
--- Thử mua area kế tiếp mỗi 5 giây.
-features.FarmAutoBuyNextArea = {
-    duy = function(on)
-        run("buy", on, 5, function()
-            -- Game lấy khu cao nhất đã mở rồi cộng 1.
-            local _, nextZone = zones.GetNextZone()
-            if nextZone then
-                net.Invoke("Zones_RequestPurchase", nextZone._id)
-            end
-        end)
-    end,
-}
 
 -- Mở rộng bán kính nhặt orb khi bật toggle.
 features.FarmAutoCollectOrb = {
@@ -351,389 +384,251 @@ local function teleportFeature(setEnabled)
     }
 end
 
--- Tọa độ cố định được quản lý riêng trong id area.lua.
-local areaData
-local areaDataWarning
--- Tải bảng tọa độ area từ GitHub và giữ trong phiên.
-local function getAreaData()
-    if areaData then return areaData end
-    local ok, result = pcall(function()
-        return (function()
--- Mỗi dòng: [area] = {x, y, z}. Dùng số area toàn game.
--- Dán toàn bộ output của collect areas.lua để thay nội dung file này.
--- Area chưa có tọa độ sẽ không teleport.
-return {
-    -- Tọa độ các area thuộc World 1.
-    [1] = { 
-[1] = {219.5340576171875, 13.276992797851562, -205.04571533203125},
-  [2] = {371.528015137, 17.277000427, -204.643005371},
-    [3] = {530.436218262, 17.276992798, -204.500427246},
-      [4] = {689.057922363, 17.276992798, -204.739868164},
-    [5] = {847.730773926, 17.276992798, -181.151062012},
-  [6] = {847.730773926, 17.276992798, 2.869628906},
-[7] = {693.013916016, 17.276992798, 27.527542114},
-  [8] = {533.096862793, 17.276992798, 27.832733154},
-    [9] = {375.098388672, 17.276992798, 28.332061768},
-      [10] = {215.588745117, 17.276992798, 54.348831177},
-        [11] = {215.588745117, 17.276992798, 237.495315552},
-      [12] = {374.897094727, 17.276992798, 263.911468506},
-    [13] = {532.996704102, 17.276992798, 263.911468506},
-  [14] = {693.097656250, 17.276992798, 264.493316650},
-[15] = {850.236877441, 17.276992798, 289.556304932},
-  [16] = {850.511901855, 17.276992798, 472.604492188},
-    [17] = {694.143554688, 17.276992798, 498.183349609},
-      [18] = {534.148803711, 17.276992798, 498.183349609},
-        [19] = {372.869506836, 17.276992798, 498.183349609},
-      [20] = {214.070678711, 17.276992798, 498.183349609},
-    [21] = {214.069091797, -32.639465332, 758.146118164},
-  [22] = {373.324096680, -32.709640503, 784.468322754},
-[23] = {534.403137207, -32.709640503, 784.468322754},
-  [24] = {810.185791016, 17.276992798, 784.387817383},
-    [25] = {970.385620117, 17.276992798, 809.872802734},
-      [26] = {970.385620117, 17.276992798, 993.215148926},
-        [27] = {824.157043457, 17.276992798, 1018.313049316},
-      [28] = {666.257568359, 17.276992798, 1018.313049316},
-    [29] = {512.755737305, 17.276992798, 1018.313049316},
-  [30] = {361.125732422, 17.276779175, 1042.642456055},
-[31] = {361.125976562, 17.276992798, 1231.018798828},
-  [32] = {512.836914062, 17.276992798, 1256.832641602},
-    [33] = {662.380737305, 17.276992798, 1256.832641602},
-      [34] = {811.870361328, 17.276992798, 1256.832641602},
-        [35] = {964.750305176, 17.276992798, 1256.832641602},
-      [36] = {1121.591796875, 17.276992798, 1281.214721680},
-    [37] = {1121.591796875, 17.276992798, 1469.695190430},
-  [38] = {968.566772461, 17.276992798, 1494.050659180},
-[39] = {819.110046387, 16.585269928, 1494.050659180},
-  [40] = {662.719848633, 17.276992798, 1520.254150391},
-    [41] = {662.719848633, 17.276992798, 1707.840209961},
-      [42] = {815.033752441, 17.276992798, 1733.475341797},
-        [43] = {963.786132812, 17.276992798, 1733.475341797},
-      [44] = {1112.056762695, 17.276992798, 1733.475341797},
-    [45] = {1260.956665039, 17.276992798, 1733.475341797},
-  [46] = {1416.591796875, 13.276992797851562, 1757.7147216796875},
-[47] = {1417.493164062, 17.276992798, 1928.445312500},
-  [48] = {1416.591796875, 17.276992798, 2094.928710938},
-    [49] = {1258.331665039, 17.276992798, 2120.725341797},
-      [50] = {1093.066650391, 17.276992798, 2118.436523438},
-        [51] = {734.831665039, 17.276992798, 2120.725341797},
-      [52] = {574.831665039, 17.276992798, 2120.725341797},
-    [53] = {416.331665039, 17.276992798, 2120.725341797},
-  [54] = {257.166687012, 17.277011871, 2145.090332031},
-[55] = {258.016052246, 17.277000427, 2312.022460938},
-  [56] = {258.015991211, 17.277000427, 2470.522460938},
-    [57] = {257.166687012, 17.277011871, 2639.223632812},
-      [58] = {415.762329102, 17.277011871, 2663.613037109},
-        [59] = {575.448608398, 17.277000427, 2664.886474609},
-      [60] = {733.948608398, 17.277000427, 2664.886474609},
-    [61] = {892.448608398, 17.277000427, 2664.886474609},
-  [62] = {1050.948608398, 17.277000427, 2664.886474609},
-[63] = {1209.842529297, 17.276992798, 2688.714843750},
-  [64] = {1209.327148438, 17.277000427, 2862.068847656},
-    [65] = {1209.327148438, 17.277000427, 3020.818847656},
-      [66] = {1209.841796875, 17.276992798, 3193.695312500},
-        [67] = {1050.064941406, 17.277000427, 3218.122070312},
-        [68] = {890.464965820, 17.277000427, 3218.122070312},
-        [69] = {732.164978027, 17.277000427, 3218.122070312},
-        [70] = {573.914978027, 17.277000427, 3218.122070312},
-        [71] = {415.414978027, 17.277000427, 3218.122070312},
-        [72] = {257.666687012, 17.277011871, 3244.090820312},
-        [73] = {257.222534180, 17.277008057, 3411.014648438},
-        [74] = {258.877136230, 17.277000427, 3566.609375000},
-        [75] = {258.236633301, 17.277015686, 3730.630615234},
-        [76] = {412.301391602, 17.277008057, 3739.108398438},
-        [77] = {572.801391602, 17.277008057, 3739.108398438},
-        [78] = {909.051391602, -32.722991943, 3739.108398438},
-        [79] = {1069.843261719, -32.735702515, 3763.714843750},
-        [80] = {1069.790771484, -32.678710938, 3936.581787109},
-        [81] = {1069.790771484, -32.678710938, 4094.681884766},
-        [82] = {1069.843261719, -32.735702515, 4267.762207031},
-        [83] = {737.210205078, 17.277008057, 4290.522460938},
-        [84] = {577.210205078, 17.277008057, 4290.522460938},
-        [85] = {416.210205078, 17.277008057, 4290.522460938},
-        [86] = {255.210205078, 17.277008057, 4290.522460938},
-        [87] = {95.460205078, 17.277008057, 4290.522460938},
-        [88] = {-64.661804199, 17.264293671, 4315.300781250},
-        [89] = {-64.787109375, 17.277008057, 4488.111328125},
-        [90] = {-64.787109375, 117.277008057, 4850.611328125},
-        [91] = {-64.787109375, 117.277008057, 5007.861328125},
-        [92] = {-64.787109375, 117.277008057, 5166.111328125},
-        [93] = {-64.787109375, 117.277008057, 5327.111328125},
-        [94] = {-64.787109375, 117.277008057, 5488.111328125},
-        [95] = {-64.787109375, 113.27700805664062, 5647.611328125},
-        [96] = {-64.787109375, 117.277008057, 5804.861328125},
-        [97] = {-64.787109375, 117.277008057, 5962.111328125},
-        [98] = {-64.787109375, 117.277008057, 6119.361328125},
-        [99] = {-64.787109375, 160.601669312, 6431.361328125},
-    },
-    -- Tọa độ các area thuộc World 2.
-    [2] = { 
-    [100] = {-9886.000000000, 17.271324158, -383.510742188},
-        [101] = {-9726.442382812, 17.276992798, -383.490234375},
-        [102] = {-9568.442382812, 17.276992798, -383.490234375},
-        [103] = {-9410.192382812, 17.276992798, -383.490234375},
-        [104] = {-9251.942382812, 17.276992798, -383.490234375},
-        [105] = {-9095.041992188, 17.276992798, -383.990234375},
-        [106] = {-8936.942382812, 17.276992798, -383.490234375},
-        [107] = {-8779.041992188, 17.276992798, -383.490234375},
-        [108] = {-8620.442382812, 17.276992798, -383.490234375},
-        [109] = {-8463.142578125, 17.276992798, -383.490234375},
-        [110] = {-8304.762695312, 17.276992798, -359.443359375},
-        [111] = {-8304.954101562, 17.276992798, -188.566406250},
-        [112] = {-8304.954101562, 17.276992798, -30.765625000},
-        [113] = {-8304.236328125, -32.639457703, 241.896591187},
-        [114] = {-8575.572265625, 16.026992798, 266.477539062},
-        [115] = {-8734.822265625, 16.026992798, 266.477539062},
-        [116] = {-8893.572265625, 16.026992798, 266.477539062},
-        [117] = {-9052.572265625, 16.026992798, 266.477539062},
-        [118] = {-9211.818359375, 16.026992798, 266.477539062},
-        [119] = {-9371.072265625, 16.026992798, 266.477539062},
-        [120] = {-9528.97265625, 16.026992797851562, 266.4775390625},
-        [121] = {-9782.222656250, 59.026992798, 266.477539062},
-        [122] = {-9950.722656250, 59.026992798, 267.477539062},
-        [123] = {-9974.249023438, 126.776992798, 577.444335938},
-        [124] = {-9974.374023438, 126.776992798, 776.644531250},
-        [125] = {-9973.120117188, 126.777000427, 979.146240234},
-        [126] = {-9677.972656250, 59.026992798, 1001.227539062},
-        [127] = {-9425.880859375, 16.026992798, 1002.509765625},
-        [128] = {-9267.031250000, 16.026992798, 1002.509765625},
-        [129] = {-9108.281250000, 16.026992798, 1002.509765625},
-        [130] = {-8948.481445312, 16.026992798, 1002.509765625},
-        [131] = {-8778.181640625, 16.026992798, 1001.809753418},
-        [132] = {-8753.578125000, 16.026992798, 1160.041015625},
-        [133] = {-8753.578125000, 16.026992798, 1319.641113281},
-        [134] = {-8753.578125000, 16.026992798, 1478.541015625},
-        [135] = {-8753.578125000, 16.026992798, 1637.291015625},
-        [136] = {-8753.578125000, 16.026992798, 1795.221191406},
-        [137] = {-8753.578125000, 16.026992798, 1955.630859375},
-        [138] = {-8753.578125000, 16.026992798, 2114.090332031},
-        [139] = {-8777.709960938, 15.986244202, 2272.175781250},
-        [140] = {-8949.942382812, 16.026992798, 2267.829101562},
-        [141] = {-9108.482421875, 16.026992798, 2267.829101562},
-        [142] = {-9267.232421875, 16.026992798, 2267.829101562},
-        [143] = {-9425.831054688, 16.026992798, 2267.829101562},
-        [144] = {-9584.532226562, 16.026992798, 2267.829101562},
-        [145] = {-9743.40234375, 16.026992797851562, 2267.8291015625},
-        [146] = {-9901.852539062, 16.026992798, 2267.829101562},
-        [147] = {-10060.062500000, 16.026992798, 2267.829101562},
-        [148] = {-10218.663085938, 16.026992798, 2267.829101562},
-        [149] = {-10377.403320312, 16.026992798, 2267.829101562},
-        [150] = {-10547.336914062, 15.986244202, 2270.480957031},
-        [151] = {-10570.601562500, 16.026992798, 2428.558837891},
-        [152] = {-10570.601562500, 16.026992798, 2587.458740234},
-        [153] = {-10584.871093750, 15.986244202, 2758.940673828},
-        [154] = {-10427.095703125, 16.026992798, 2777.791259766},
-        [155] = {-10269.496093750, 16.026992798, 2777.791259766},
-        [156] = {-10110.795898438, 16.026992798, 2777.791259766},
-        [157] = {-9952.895507812, 16.026992798, 2777.791259766},
-        [158] = {-9793.668945312, 15.986244202, 2779.391113281},
-        [159] = {-9782.799804688, 16.026992798, 2949.748535156},
-        [160] = {-9782.597656250, 16.026992798, 3109.801269531},
-        [161] = {-9777.918945312, 15.986244202, 3284.740966797},
-        [162] = {-9935.546875000, 16.026992798, 3282.021484375},
-        [163] = {-10095.778320312, 16.026992798, 3282.604980469},
-        [164] = {-10254.778320312, 16.026992798, 3282.604980469},
-        [165] = {-10413.877929688, 16.026992798, 3282.604980469},
-        [166] = {-10570.778320312, 16.026992798, 3282.604980469},
-        [167] = {-10729.578125000, 16.026992798, 3282.604980469},
-        [168] = {-10888.578125000, 16.026992798, 3282.604980469},
-        [169] = {-11046.978515625, 16.026992798, 3282.604980469},
-        [170] = {-11218.607421875, 15.986244201660156, 3267.993896484375},
-        [171] = {-11238.144531250, 16.026992798, 3425.878417969},
-        [172] = {-11238.144531250, 16.026992798, 3582.678466797},
-        [173] = {-11238.144531250, 16.026992798, 3740.478515625},
-        [174] = {-11238.144531250, 16.026992798, 3898.438476562},
-        [175] = {-11235.371093750, 15.986244202, 4069.440429688},
-        [176] = {-11077.531250000, 16.026992798, 4089.509765625},
-        [177] = {-10918.630859375, 16.026992798, 4089.509765625},
-        [178] = {-10759.531250000, 16.026992798, 4089.509765625},
-        [179] = {-10600.630859375, 16.026992798, 4089.009765625},
-        [180] = {-10441.870117188, 16.026992798, 4088.366943359},
-        [181] = {-10282.969726562, 16.026992798, 4087.867919922},
-        [182] = {-10111.319335938, 15.986244202, 4088.007080078},
-        [183] = {-10083.375000000, 16.026992798, 4246.471679688},
-        [184] = {-10083.375000000, 16.026992798, 4406.004882812},
-        [185] = {-10084.463867188, 15.986244202, 4577.757812500},
-        [186] = {-10242.582031250, 16.026992798, 4605.658203125},
-        [187] = {-10401.196289062, 16.026992798, 4605.658203125},
-        [188] = {-10559.916992188, 16.026992798, 4605.658203125},
-        [189] = {-10718.716796875, 16.026992798, 4605.658203125},
-        [190] = {-10877.732421875, 16.026992798, 4605.908203125},
-        [191] = {-11048.620117188, 15.986244202, 4604.682617188},
-        [192] = {-11068.301757812, 16.027000427, 4760.956054688},
-        [193] = {-11067.877929688, 16.026992798, 4919.374023438},
-        [194] = {-11067.8779296875, 12.026992797851562, 5078.3740234375},
-        [195] = {-11067.877929688, 16.026992798, 5236.374023438},
-        [196] = {-11067.877929688, 16.026992798, 5394.374023438},
-        [197] = {-11067.877929688, 16.026992798, 5553.273437500},
-        [198] = {-11067.877929688, 16.026992798, 5712.073242188},
-        [199] = {-11067.877929688, 16.026992798, 5871.073242188},
-    },
-    -- Tọa độ các area thuộc World 3.
-    [3] = { 
-        [200] = {-2794.683105469, 17.441467285, -8503.563476562},
-        [201] = {-2631.645019531, 17.441467285, -8503.762695312},
-        [202] = {-2467.703613281, 17.441467285, -8503.820312500},
-        [203] = {-2305.400878906, 18.191467285, -8505.840820312},
-        [204] = {-2141.62109375, 14.19146728515625, -8505.990234375},
-        [205] = {-2684.145019531, 234.822799683, -12964.686523438},
-        [206] = {-3304.645019531, 294.822814941, -12966.936523438},
-        [207] = {-3894.145019531, 413.916870117, -12968.737304688},
-        [208] = {-4295.795410156, 595.767395020, -12942.186523438},
-        [209] = {-4758.545410156, 706.367431641, -12955.386718750},
-        [210] = {-2684.79345703125, 221.35311889648438, -22099.36328125},
-        [211] = {-2308.027343750, 201.535705566, -22096.976562500},
-        [212] = {-2689.240722656, 200.785705566, -21726.455078125},
-        [213] = {-3062.263671875, 199.410705566, -22093.687500000},
-        [214] = {-2685.490234375, 198.860702515, -22473.281250000},
-        [215] = {779.854736328, 17.441467285, -14305.637695312},
-        [216] = {942.104736328, 17.441467285, -14305.637695312},
-        [217] = {1103.979736328, 17.441467285, -14305.637695312},
-        [218] = {1265.479736328, 17.441467285, -14305.637695312},
-        [219] = {1427.479736328, 17.441467285, -14305.637695312},
-        [220] = {779.854736328125, 17.44146728515625, -36305.63671875},
-        [221] = {942.104736328, 17.441467285, -36305.636718750},
-        [222] = {1103.979736328, 17.441467285, -36305.636718750},
-        [223] = {1265.479736328, 17.441467285, -36305.636718750},
-        [224] = {1427.479736328125, 17.44146728515625, -36305.63671875},
-        [225] = {779.854736328, 17.441467285, -24948.794921875},
-        [226] = {942.104736328, 17.441467285, -24948.794921875},
-        [227] = {1103.979736328, 17.441467285, -24948.794921875},
-        [228] = {1265.479736328, 17.441467285, -24948.794921875},
-        [229] = {1427.479736328125, 14.44146728515625, -24948.794921875},
-        [230] = {5457.054687500, 17.441467285, -20569.093750000},
-        [231] = {5806.284179688, 102.638389587, -20569.093750000},
-        [232] = {6156.297851562, 198.691513062, -20569.093750000},
-        [233] = {6605.690429688, 317.441467285, -20569.093750000},
-        [234] = {6986.8046875, 417.44146728515625, -20569.09375},
-        [235] = {8684.754882812, 212.441467285, -11318.494140625},
-        [236] = {8855.354492188, 212.441467285, -11318.494140625},
-        [237] = {9023.304687500, 212.441467285, -11318.494140625},
-        [238] = {9182.754882812, 212.441467285, -11318.494140625},
-        [239] = {9345.304687500, 212.441467285, -11318.494140625},
-    },
-    -- Tọa độ các area thuộc World 4.
-    [4] = { 
-        [240] = {-15715.000000000, 17.271324158, -383.510742188},
-        [241] = {-15555.442382812, 17.276992798, -383.490234375},
-        [242] = {-15397.442382812, 17.276992798, -383.490234375},
-        [243] = {-15239.192382812, 17.276992798, -383.490234375},
-        [244] = {-15080.942382812, 17.276992798, -383.490234375},
-        [245] = {-14924.041992188, 17.276992798, -383.990234375},
-        [246] = {-14765.942382812, 17.276992798, -383.490234375},
-        [247] = {-14608.041992188, 17.276992798, -383.490234375},
-        [248] = {-14449.442382812, 17.276992798, -383.490234375},
-        [249] = {-14290.768554688, 17.276992798, -359.901062012},
-        [250] = {-14289.756835938, 17.276992798, -188.457199097},
-        [251] = {-14289.756835938, 17.276992798, -29.837184906},
-        [252] = {-14289.756835938, 17.276992798, 128.282806396},
-        [253] = {-14289.756835938, 17.276992798, 286.172790527},
-        [254] = {-14290.768554688, 17.276992798, 456.386169434},
-        [255] = {-14450.633789062, 17.276992798, 481.905181885},
-        [256] = {-14609.523437500, 17.276992798, 481.905181885},
-        [257] = {-14767.483398438, 17.276992798, 481.905181885},
-        [258] = {-14923.703125000, 17.276992798, 481.905181885},
-        [259] = {-15083.518554688, 17.276992798, 505.542907715},
-        [260] = {-15081.930664062, 17.276992798, 676.655090332},
-        [261] = {-15081.930664062, 17.276992798, 835.455078125},
-        [262] = {-15081.930664062, 17.276992798, 993.455078125},
-        [263] = {-15081.930664062, 17.276992798, 1152.455078125},
-        [264] = {-15058.228515625, 17.276992798, 1313.508789062},
-        [265] = {-14885.829101562, 17.981407166, 1312.447143555},
-        [266] = {-14727.206054688, 18.440612793, 1312.447143555},
-        [267] = {-14567.705078125, 18.041351318, 1312.227905273},
-        [268] = {-14409.354492188, 18.041351318, 1312.227905273},
-        [269] = {-14251.768554688, 17.276992798, 1338.098876953},
-        [270] = {-14250.506835938, 17.276992798, 1509.042724609},
-        [271] = {-14250.506835938, 17.276992798, 1667.662841797},
-        [272] = {-14250.506835938, 17.276992798, 1825.782714844},
-        [273] = {-14250.506835938, 17.276992798, 1983.672851562},
-        [274] = {-14251.518554688, 17.276992798, 2153.886230469},
-        [275] = {-14411.460937500, 17.276992798, 2179.477539062},
-        [276] = {-14569.460937500, 17.276992798, 2179.477539062},
-        [277] = {-14726.960937500, 17.276992798, 2179.477539062},
-        [278] = {-14885.210937500, 17.276992798, 2179.477539062},
-        [279] = {-15044.768554688, 17.276992798, 2202.792724609},
-    },
-}
-
-
-        end)()
-    end)
-    if ok and type(result) == "table" and type(result[1]) == "table" then
-        areaData = result
-        return areaData
-    end
-    local reason = ok and "File phải return bảng tọa độ theo world, ví dụ [1] = {...}." or tostring(result)
-    if areaDataWarning ~= reason then
-        areaDataWarning = reason
-        warn("[Auto Tele] id area.lua: " .. reason)
-    end
+-- [RANK-AREA] Surveyed coordinates/prices; no Workspace model search.
+local currency=require(client.CurrencyCmds)
+local eggCmds=require(client.EggCmds)
+local eggCost=require(client.Parent.Balancing.CalcEggPricePlayer)
+local variables=require(client.Parent.Variables)
+local save=require(client.Save)
+local zoneByNumber={}
+for id,definition in pairs(dir.Zones)do
+    if areaData[definition.ZoneNumber]then zoneByNumber[definition.ZoneNumber]={id=id,dir=definition}end
 end
-
--- Area mục tiêu = best area đã mở, giới hạn theo world đang đứng.
+local environment=getgenv()
+local session=type(environment.DuyDuyRankAreaProgress)=="table"and environment.DuyDuyRankAreaProgress or {done={}}
+session.done=session.done or {}
+session.skipped=session.skipped or {}
+environment.DuyDuyRankAreaProgress=session
+local navigation={buy=false,area=false,status="idle",nextSend=0}
+local function validNumber(n)return type(n)=="number"and n==n and math.abs(n)<math.huge end
+local function petAmount(data)
+    local inventory=data and data.Inventory and data.Inventory.Pet
+    if type(inventory)~="table"then return nil end
+    local amount=0
+    for _,item in pairs(inventory)do amount+=item._am or 1 end
+    return amount
+end
 local function getTargetArea(world)
-    local best, maxArea = 0, 0
-    for id, zone in pairs(dir.Zones) do
-        if zone.WorldNumber == world then
-            maxArea = math.max(maxArea, zone.ZoneNumber)
-        end
-        if zone.ZoneNumber > best and zones.Owns(id) then
-            best = zone.ZoneNumber
-        end
+    local best
+    for n,z in pairs(zoneByNumber)do
+        if z.dir.WorldNumber==world and zones.Owns(z.id)and(not best or n>best)then best=n end
     end
-    if world == 1 then maxArea = math.min(maxArea, 99) end
-    if best == 0 or maxArea == 0 then return end
-    return math.min(best, maxArea)
+    return best
+end
+local function flightBusy()
+    return variables.IsUsingCannon or variables.IsRebirthing or variables.IsTeleportingWorld2
+        or variables.IsTeleportingWorld3 or variables.IsTeleportingWorld4
+end
+local function goToArea(n,hatch)
+    local z=zoneByNumber[n]
+    if not z or worlds.GetWorldNumber()~=z.dir.WorldNumber or instancing.GetInstanceID()~=nil
+        or flightBusy()then return false end
+    local character=player.Character
+    local root=character and character:FindFirstChild("HumanoidRootPart")
+    if not root then return false end
+    if navigation.arrival then
+        local arrival=navigation.arrival
+        if os.clock()>arrival.untilAt then
+            navigation.arrival=nil
+            navigation.status="teleport_timeout"
+            navigation.nextNative=os.clock()+5
+            return false
+        end
+        if map.GetCurrentZone()~=arrival.id or root.AssemblyLinearVelocity.Magnitude>=8 then
+            arrival.stableAt=nil;return false
+        end
+        arrival.stableAt=arrival.stableAt or os.clock()
+        if os.clock()-arrival.stableAt<0.4 then return false end
+        navigation.arrival=nil
+    end
+    local row=areaData[n]
+    local point=hatch and (row.coords[2]or row.coords[1])or row.coords[1]
+    local position=Vector3.new(point[1],point[2],point[3])
+    local key=n..(hatch and ":hatch"or ":farm")
+    if navigation.positionKey~=key then navigation.positionKey=key;navigation.positionAt=os.clock()end
+    local close=(root.Position-position).Magnitude<=4
+    if not close then
+        character:PivotTo(CFrame.new(position))
+        root.AssemblyLinearVelocity=Vector3.zero
+        if hatch or os.clock()-navigation.positionAt<1 then return false end
+    end
+    if close and (hatch or (map.GetCurrentZone()==z.id and map.IsInDottedBox()))then return true end
+    -- Coordinates exist but the destination is not loaded: ask the game once, wait for landing.
+    if os.clock()-(navigation.positionAt or os.clock())<1 then return false end
+    if os.clock()<(navigation.nextNative or 0)then return false end
+    if map.GetCurrentZone()==z.id then
+        -- Native TeleportZones rejects "already here"; retry the recorded point after backoff.
+        navigation.nextNative=os.clock()+3
+        character:PivotTo(CFrame.new(position));return false
+    end
+    navigation.nextNative=os.clock()+10
+    navigation.arrival={id=z.id,untilAt=os.clock()+30}
+    local ok,accepted,message=pcall(tele.TeleportZones,z.id)
+    if not navigation.buy and not navigation.area then return false end
+    if not ok or accepted==false then
+        navigation.arrival=nil
+        navigation.status=tostring(ok and message or accepted)
+    end
+    return false
+end
+local function hatchReceived(pending,data)
+    local amount=petAmount(data)
+    return (validNumber(amount)and validNumber(pending.pets)and amount-pending.pets>=pending.count)
+        or (validNumber(data.EggsHatched)and validNumber(pending.hatched)
+            and data.EggsHatched-pending.hatched>=pending.count)
+end
+local function progressStep()
+    if not navigation.buy or instancing.GetInstanceID()~=nil or flightBusy()then return 0.5 end
+    local data=save.Get()
+    local world=worlds.GetWorldNumber()
+    if not data or not world then return 1 end
+    local rebirth=data.Rebirths or 0
+    if session.rebirth~=rebirth then
+        session.rebirth=rebirth;session.done={};session.skipped={};session.pending=nil;session.purchase=nil
+        navigation.arrival=nil;navigation.nextNative=nil
+    end
+    if session.pending then
+        local pending=session.pending
+        if hatchReceived(pending,data)then
+            session.done[pending.zone]=true;session.pending=nil;navigation.hatchZone=nil
+        elseif os.clock()-pending.at>30 then
+            goToArea(pending.zone,false)
+            navigation.status="hatch_unconfirmed_zone_"..pending.zone
+            if not pending.warned then
+                pending.warned=true
+                warn("[Rank / Open map] Zone "..pending.zone..": hatch chưa được xác nhận; tiếp tục farm, không mua lặp.")
+            end
+            return 2 -- Never buy the same batch again when its result is unknown.
+        else navigation.status="waiting_pet_receipt";return 0.25 end
+    end
+    if session.purchase then
+        local pending=session.purchase
+        if zones.Owns(pending.id)then
+            session.purchase=nil;navigation.nextSend=0
+            return 0.25
+        elseif os.clock()<pending.untilAt then return 0.5
+        else session.purchase=nil;navigation.nextSend=os.clock()+3 end
+    end
+    if variables.OpeningEgg and variables.OpeningEgg>0 then return 0.25 end
+    local n=getTargetArea(world)
+    if not n then return 1 end
+    -- World travel owns movement if a higher world is already available.
+    for other,z in pairs(zoneByNumber)do
+        if z.dir.WorldNumber>world and zones.Owns(z.id)then return 1 end
+    end
+    -- End of progression: rank quests own positions from here.
+    if n>=279 then navigation.status="rank_quests";return 3 end
+    local row=areaData[n]
+    navigation.zone=n
+    if navigation.hatchZone~=n or row.noEgg or session.done[n]or session.skipped[n]then
+        navigation.hatchZone=nil
+        if not goToArea(n,false)then navigation.status="moving_to_farm";return 0.25 end
+    end
+    if not row.noEgg and not session.done[n]and not session.skipped[n]then
+        local egg=dir.Eggs[row.eggId]
+        assert(egg,"Unknown surveyed egg "..tostring(row.eggId))
+        if not eggCmds.IsEggAvailable(row.eggId)then
+            -- The survey account owned later zones; a nearby egg may unlock one zone later.
+            session.skipped[n]="egg_not_available";navigation.hatchZone=nil
+            navigation.status="egg_not_available_yet";return 0.5
+        end
+        local count=eggCmds.GetMaxHatch(egg)
+        assert(validNumber(count)and count>=1,"Cannot read maximum hatch")
+        local unitPrice=row.eggPrice
+        -- Use current client modifiers if Golden/Charged/mastery pricing changed after the survey.
+        local ok,currentPrice=pcall(eggCost,egg)
+        if ok and validNumber(currentPrice)and currentPrice>0 then unitPrice=currentPrice end
+        assert(validNumber(unitPrice)and unitPrice>0,"Invalid surveyed egg price")
+        if currency.Get(row.eggCurrency)<unitPrice*count then
+            navigation.hatchZone=nil
+            goToArea(n,false)
+            navigation.status="farming_for_max_hatch";return 0.5
+        end
+        navigation.hatchZone=n
+        if not goToArea(n,true)then navigation.status="moving_to_egg";return 0.25 end
+        if not eggCmds.IsUnlocked(row.eggId)then
+            if os.clock()<(navigation.nextUnlock or 0)then return 0.5 end
+            if not navigation.buy or flightBusy()then return 0.5 end
+            navigation.nextUnlock=os.clock()+5
+            local ok,accepted,message=pcall(eggCmds.RequestUnlock,row.eggId)
+            navigation.status=ok and accepted and "waiting_egg_unlock"or tostring(message or accepted or "unlock_rejected")
+            return 0.5
+        end
+        if variables.OpeningEgg and variables.OpeningEgg>0 or os.clock()<(session.hatchReadyAt or 0)then return 0.25 end
+        -- Off/rebirth/world may change while a dependency yields.
+        if not navigation.buy or worlds.GetWorldNumber()~=world or (save.Get().Rebirths or 0)~=rebirth then return 0.5 end
+        local pending={zone=n,count=count,pets=petAmount(data),hatched=data.EggsHatched,at=os.clock()}
+        session.pending=pending
+        session.hatchReadyAt=os.clock()+math.max(0,eggCmds.ComputeDebounce())
+        local callOK,accepted,message=pcall(eggCmds.RequestPurchase,row.eggId,count)
+        if callOK and accepted==false then
+            session.pending=nil;navigation.hatchZone=nil;navigation.status=tostring(message or "hatch_rejected")
+            -- Failure backoff, then return to farm on the next step.
+            session.hatchReadyAt=os.clock()+3
+        elseif not callOK or accepted~=true then
+            navigation.status="waiting_unknown_hatch_result"
+        end
+        return 0.25
+    end
+    -- row.price belongs to the DESTINATION zone, not the one currently being farmed.
+    local nextZone=zoneByNumber[n+1]
+    if not nextZone or nextZone.dir.WorldNumber~=world then
+        navigation.status="waiting_world_or_rebirth";return 1
+    end
+    local nextRow=areaData[n+1]
+    if os.clock()<navigation.nextSend then return 0.5 end
+    if currency.Get(nextRow.currency)<nextRow.price then navigation.status="farming_for_gate";return 0.5 end
+    if not navigation.buy or worlds.GetWorldNumber()~=world or zones.Owns(nextZone.id)then return 0.5 end
+    session.purchase={id=nextZone.id,untilAt=os.clock()+12}
+    navigation.nextSend=os.clock()+3
+    local ok,accepted,message=pcall(net.Invoke,"Zones_RequestPurchase",nextZone.id)
+    if ok and accepted==false then
+        session.purchase=nil;navigation.nextSend=os.clock()+5
+        navigation.status=tostring(message or "gate_rejected")
+    else navigation.status="waiting_zone_unlock"end
+    return 0.5
 end
 
--- Chỉ so X/Z; dung sai nhỏ tránh tele lại do sai số tọa độ.
-local areaXZTolerance = 0.1
-
--- Đưa nhân vật về tọa độ đã lưu của area mục tiêu.
-features.FarmTeleToBestArea = teleportFeature(function(on, shared)
-    local eventTele = shared and shared.EventTeleToBestArea
-    if eventTele then eventTele.duy(on, shared) end
-    run("area", on, 3, function()
-        -- Không kéo nhân vật từ một instance về tọa độ overworld.
-        if instancing.GetInstanceID() ~= nil then return end
-        local char = player.Character
-        local world = worlds.GetWorldNumber()
-        if not char or not char:FindFirstChild("HumanoidRootPart") or not world then return end
-        local target = getTargetArea(world)
-        if not target then return end
-
-        local data = getAreaData()
-        local entry = data and data[world]
-        if not entry then return end
-        local position = entry[target]
-        -- Chưa điền tọa độ: chờ, không tự dò map hoặc teleport của game.
-        if type(position) == "table" and type(position[1]) == "number" and type(position[2]) == "number" and type(position[3]) == "number" then
-            -- HttpGet có thể yield: kiểm tra lại trước khi dịch chuyển.
-            if instancing.GetInstanceID() ~= nil then return end
-            if player.Character ~= char or worlds.GetWorldNumber() ~= world then return end
-            if getTargetArea(world) ~= target then return end
-            local current = char:GetPivot().Position
-            if math.abs(current.X - position[1]) <= areaXZTolerance
-                and math.abs(current.Z - position[3]) <= areaXZTolerance then return end
-            char:PivotTo(CFrame.new(position[1], position[2], position[3]))
-        end
+features.FarmTeleToBestArea = teleportFeature(function(on)
+    navigation.area=on==true
+    run("area",on,0.5,function()
+        if navigation.buy then return end
+        local world=worlds.GetWorldNumber()
+        local n=world and getTargetArea(world)
+        if n then goToArea(n,false)end
     end)
 end)
 
--- Dịch chuyển tới world cao nhất đã mở.
 features.FarmTeleToBestWorld = teleportFeature(function(on)
-    run("world", on, 5, function()
-        local cur = worlds.GetWorldNumber()
-        if not cur then return end
-
-        for id = 4, cur + 1, -1 do
-            if tele.CanTeleportToWorldRaw(id) then
-                net.Invoke("World" .. id .. "Teleport")
-                break
+    run("world",on,2,function()
+        if flightBusy()or instancing.GetInstanceID()~=nil then return end
+        local world=worlds.GetWorldNumber()
+        if not world then return end
+        if navigation.worldPending then
+            if navigation.worldPending.world==world then navigation.worldPending=nil
+            elseif os.clock()<navigation.worldPending.untilAt then return 1
+            else navigation.worldPending=nil end
+        end
+        for id=4,world+1,-1 do
+            if tele.CanTeleportToWorldRaw(id)then
+                navigation.worldPending={world=id,untilAt=os.clock()+30}
+                navigation.arrival=nil
+                net.Invoke("World"..id.."Teleport")
+                return 1
             end
         end
     end)
 end)
+
+features.FarmAutoBuyNextArea = {
+    duy=function(on)
+        navigation.buy=on==true
+        if not navigation.buy then navigation.arrival=nil;navigation.hatchZone=nil end
+        run("buy",on,0.25,progressStep)
+    end,
+    status=function()return navigation.status,navigation.zone end,
+}
+-- [RANK-AREA] END
 
 -- Chỉ mua slot kế tiếp được rank cho phép; không quét remote ID 1..99 mãi.
 local function updSlot(key, on, remote)
@@ -1646,6 +1541,108 @@ return features
 
 end
 
+-- ==================== STATIC SCENE ARCHIVE ====================
+-- Codec đóng gói dữ liệu, không chạy worker hoặc sửa cảnh khi require.
+moduleFactories.sceneArchive=function()
+ local http=game:GetService("HttpService")
+ local compress=lz4compress or (type(lz4)=="table" and lz4.compress)
+ local decompress=lz4decompress or (type(lz4)=="table" and lz4.decompress)
+ local allowed={Folder=true,Model=true,Part=true,WedgePart=true,CornerWedgePart=true}
+ local common={"Name","Archivable"}
+ local partProperties={"Size","CFrame","PivotOffset","Color","Material","MaterialVariant",
+  "Transparency","Reflectance","CastShadow","CanCollide","CanTouch","CanQuery","Anchored",
+  "CollisionGroup","Massless","RootPriority","TopSurface","BottomSurface","LeftSurface",
+  "RightSurface","FrontSurface","BackSurface"}
+ local function encode(value)
+  local kind=typeof(value)
+  if kind=="Vector3" then return {t="v",v={value.X,value.Y,value.Z}} end
+  if kind=="Color3" then return {t="c",v={value.R,value.G,value.B}} end
+  if kind=="CFrame" then return {t="f",v={value:GetComponents()}} end
+  if kind=="EnumItem" then return {t="e",kind=tostring(value.EnumType):gsub("^Enum%.",""),v=value.Name} end
+  if kind=="number" or kind=="boolean" or kind=="string" then return value end
+  error("Unsupported scene value: "..kind)
+ end
+ local function decode(value)
+  if type(value)~="table" then return value end
+  if value.t=="v" then return Vector3.new(table.unpack(value.v)) end
+  if value.t=="c" then return Color3.new(table.unpack(value.v)) end
+  if value.t=="f" then return CFrame.new(table.unpack(value.v)) end
+  if value.t=="e" then return Enum[value.kind][value.v] end
+  error("Invalid scene value")
+ end
+ local function equal(a,b)
+  if typeof(a)~=typeof(b) then return false end
+  if typeof(a)=="CFrame" then
+   return (a.Position-b.Position).Magnitude<0.0001 and a.LookVector:Dot(b.LookVector)>0.99999
+    and a.UpVector:Dot(b.UpVector)>0.99999
+  end
+  if typeof(a)=="Vector3" then return (a-b).Magnitude<0.0001 end
+  if typeof(a)=="Color3" then return math.abs(a.R-b.R)+math.abs(a.G-b.G)+math.abs(a.B-b.B)<0.00001 end
+  return a==b
+ end
+ local codec={available=type(compress)=="function" and type(decompress)=="function"}
+ function codec.pack(root)
+  assert(codec.available,"LZ4 unavailable")
+  -- Cha luôn đứng trước con; không phụ thuộc thứ tự GetDescendants của engine.
+  local objects={root};local cursor=1
+  while cursor<=#objects do
+   for _,v in ipairs(objects[cursor]:GetChildren()) do objects[#objects+1]=v end
+   cursor+=1
+  end
+  local ids={};for i,v in ipairs(objects) do ids[v]=i end
+  local rows={}
+  for i,v in ipairs(objects) do
+   assert(allowed[v.ClassName],"Unsupported scene class: "..v.ClassName)
+   if v:IsA("Model") then assert(v.PrimaryPart==nil or ids[v.PrimaryPart],"External model reference") end
+   local props={};for _,key in ipairs(common) do props[key]=encode(v[key]) end
+   if v:IsA("BasePart") then
+    assert(v.Anchored and v.CustomPhysicalProperties==nil,"Nonstatic/custom physical part")
+    for _,key in ipairs(partProperties) do props[key]=encode(v[key]) end
+    if v:IsA("Part") then props.Shape=encode(v.Shape) end
+   elseif v:IsA("Model") then props.WorldPivot=encode(v.WorldPivot) end
+   local attrs={};for key,value in pairs(v:GetAttributes()) do attrs[key]=encode(value) end
+   rows[i]={class=v.ClassName,parent=ids[v.Parent] or 0,props=props,attrs=attrs,tags=v:GetTags(),
+    primary=v:IsA("Model") and ids[v.PrimaryPart] or nil,
+    scale=v:IsA("Model") and v:GetScale() or nil,
+    pivot=v:IsA("Model") and encode(v:GetPivot()) or nil}
+  end
+  local raw=http:JSONEncode({version=2,nodes=rows})
+  local packed=compress(raw)
+  assert(decompress(packed,#raw)==raw,"LZ4 verification failed")
+  return {data=packed,rawBytes=#raw,nodes=#rows}
+ end
+ function codec.unpack(record)
+  local archive=http:JSONDecode(decompress(record.data,record.rawBytes))
+  assert(archive.version==2 and #archive.nodes==record.nodes,"Invalid scene archive")
+  local objects={}
+  local ok,problem=pcall(function()
+   for i,row in ipairs(archive.nodes) do
+    assert(allowed[row.class],"Invalid scene class")
+    local v=Instance.new(row.class);objects[i]=v
+    if v:IsA("Model") then v:ScaleTo(row.scale) end
+    for key,value in pairs(row.props) do v[key]=decode(value) end
+    for key,value in pairs(row.attrs) do v:SetAttribute(key,decode(value)) end
+    for _,tag in ipairs(row.tags) do v:AddTag(tag) end
+    if row.parent~=0 then v.Parent=assert(objects[row.parent],"Invalid scene parent") end
+   end
+   for i,row in ipairs(archive.nodes) do
+    if row.primary then objects[i].PrimaryPart=assert(objects[row.primary],"Invalid model primary part") end
+   end
+   for i,row in ipairs(archive.nodes) do
+    local v=objects[i]
+    for key,value in pairs(row.props) do assert(equal(v[key],decode(value)),"Scene property differs: "..key) end
+    if v:IsA("Model") then
+     assert(equal(v:GetPivot(),decode(row.pivot)),"Scene model pivot differs")
+     assert(math.abs(v:GetScale()-row.scale)<0.00001,"Scene model scale differs")
+    end
+   end
+  end)
+  if not ok then for _,v in ipairs(objects) do v:Destroy() end;error(problem) end
+  return objects[1]
+ end
+ return codec
+end
+
 -- ==================== OPTIMIZE ====================
 moduleFactories.optimize=function()
 local features = {}
@@ -1686,6 +1683,15 @@ local sceneInstancing = require(game:GetService("ReplicatedStorage").Library.Cli
 local sceneEnterConnection
 local suspendedCallbacks = {}
 local deepMetrics = {parked=0, suspended=0}
+local sceneCodec=moduleFactories.sceneArchive()
+local archivedStatic={}
+local archiveAttempted=setmetatable({}, {__mode="k"})
+local archiveBytes="DUY_DUY_SCENE_ARCHIVE_V1\n"
+local archiveNeedsCompaction=false
+local archivePath="duy duy rank/"..tostring(localPlayer.UserId).."/scene-cache.bin"
+deepMetrics.archivedNodes=0
+deepMetrics.archiveRawBytes=0
+deepMetrics.archivePackedBytes=0
 deepMetrics.blockedWorldFX=0
 deepMetrics.expiredCosmetics=0
 
@@ -2153,9 +2159,89 @@ local function hasLiveSceneParent(parent)
     end
     return false
 end
+local function isStaticArchiveContext(root,parent)
+    if not (root:IsA("Model") or root:IsA("Folder")) then return false end
+    if parent==workspace then return root.Name:match("^Border%d+$")~=nil end
+    local zone=parent.Parent
+    local map=zone and zone.Parent
+    return (parent.Name=="PARTS" or parent.Name=="PARTS_LOD") and map~=nil
+        and map.Parent==workspace and map.Name:match("^Map%d*$")~=nil
+end
+local function archiveStaticRoot(root,parent)
+    -- Chỉ biên/đồ trang trí PARTS đã tách; giữ Model gốc cho tham chiếu native.
+    -- Các loại geometry khác phải được bổ sung codec và kiểm chứng riêng.
+    if not sceneCodec.available or archiveAttempted[root] or not isStaticArchiveContext(root,parent)
+        or root.Parent~=sceneVault then return false end
+    archiveAttempted[root]=true
+    local size=#root:GetDescendants()
+    if size<16 or size>512 then return false end
+    local ok,record=pcall(sceneCodec.pack,root)
+    if not ok then return end
+    local verified,copy=pcall(sceneCodec.unpack,record)
+    if not verified then return end
+    local sameCount=#copy:GetDescendants()==#root:GetDescendants()
+    copy:Destroy()
+    if not sameCount then return end
+    local frame=string.format("%010d%010d%010d",#record.data,record.rawBytes,record.nodes)..record.data
+    -- Root của map cũ đã dỡ: bỏ frame cũ trước khi ghi tiếp, tránh đầy cache
+    -- sau nhiều lần đổi map dù số cảnh đang giữ không tăng.
+    local activeBytes=archiveBytes
+    if archiveNeedsCompaction then
+        local frames={"DUY_DUY_SCENE_ARCHIVE_V1\n"}
+        for _,active in pairs(archivedStatic) do
+            frames[#frames+1]=string.format("%010d%010d%010d",#active.data,active.rawBytes,active.nodes)..active.data
+        end
+        activeBytes=table.concat(frames)
+    end
+    local nextBytes=activeBytes..frame
+    if #nextBytes>4*1024*1024 then return end -- Giới hạn archive của một phiên treo dài.
+    -- Thiếu API tệp: giữ bản nén trong RAM; không giả báo đã lưu xuống đĩa.
+    if type(writefile)=="function" and type(readfile)=="function" then
+        local saved=pcall(function()
+            if type(makefolder)=="function" then pcall(makefolder,"duy duy rank/"..tostring(localPlayer.UserId)) end
+            writefile(archivePath,nextBytes)
+            assert(readfile(archivePath)==nextBytes,"Scene archive file verification failed")
+        end)
+        if not saved then return end -- Không giải phóng cảnh khi file chưa ghi đúng.
+    end
+    archiveBytes=nextBytes
+    archiveNeedsCompaction=false
+    archivedStatic[root]=record -- Đặt bản phục hồi trước khi giải phóng part gốc.
+    deepMetrics.archivedNodes+=record.nodes-1
+    deepMetrics.archiveRawBytes+=record.rawBytes
+    deepMetrics.archivePackedBytes+=#record.data
+    for _,child in ipairs(root:GetChildren()) do child:Destroy() end
+    return true
+end
+local function forgetArchivedRoot(root)
+    local record=archivedStatic[root]
+    if not record then return end
+    archivedStatic[root]=nil
+    deepMetrics.archivedNodes-=record.nodes-1
+    deepMetrics.archiveRawBytes-=record.rawBytes
+    deepMetrics.archivePackedBytes-=#record.data
+    archiveNeedsCompaction=true
+    if next(archivedStatic)==nil then
+        archiveBytes="DUY_DUY_SCENE_ARCHIVE_V1\n";archiveNeedsCompaction=false
+    end
+end
+local function restoreArchivedRoot(root)
+    local record=archivedStatic[root]
+    if not record then return true end
+    local ok,copy=pcall(sceneCodec.unpack,record)
+    if not ok then warn("[Super Optimize] Không giải nén được cảnh: "..tostring(copy));return false end
+    local primary=copy:IsA("Model") and copy.PrimaryPart
+    local pivot=copy:IsA("Model") and copy.WorldPivot
+    for _,child in ipairs(copy:GetChildren()) do child.Parent=root end
+    if root:IsA("Model") then root.PrimaryPart=primary;root.WorldPivot=pivot end
+    copy:Destroy()
+    forgetArchivedRoot(root)
+    return true
+end
 local function restoreGeometry(plotsOnly)
     for instance,parent in pairs(parkedGeometry) do
         if plotsOnly and parent.Name~="Plots" then continue end
+        if not restoreArchivedRoot(instance) then continue end
         releaseSceneProxy(instance)
         -- Map/world cũ đã unload: không dựng lại geometry của world đó.
         if instance.Parent==sceneVault then
@@ -2165,15 +2251,23 @@ local function restoreGeometry(plotsOnly)
         end
         parkedGeometry[instance]=nil
     end
-    if plotsOnly then
-        local count=0;for _ in pairs(parkedGeometry) do count+=1 end
-        deepMetrics.parked=count
-    else deepMetrics.parked=0 end
+    local count=0;for _ in pairs(parkedGeometry) do count+=1 end
+    deepMetrics.parked=count
 end
 
 -- [RANK-SUPER-CALLBACKS] Danh sách callback chỉ hiển thị; không tắt cả LocalScript.
 -- Chỉ thêm nguồn sau khi đã đọc callback của game, không dùng tên gần giống.
 local cosmeticCallbackSources = {
+    -- Native v640: chỉ UI/hoạt ảnh trứng trưng bày, không gửi hatch/nhận pet.
+    ["Scripts.GUIs.Leveling XP Bar"]={[99]=true},
+    ["Scripts.GUIs.Wings HUD"]={[54]=true},
+    ["Scripts.GUIs.Ultimates HUD"]={[237]=true},
+    ["Scripts.GUIs.Inventory"]={[562]=true,[3437]=true},
+    ["Scripts.GUIs.Ranks"]={[990]=true},
+    ["Scripts.GUIs.Teleport Map V2"]={[1195]=true},
+    ["Scripts.GUIs.Bottom Buttons"]={[404]=true},
+    ["Scripts.GUIs.Achievements"]={[409]=true},
+    ["Scripts.Game.CustomEggs Frontend"]={[268]=true,[318]=true},
     -- Dòng khai báo callback native v1216; khác phiên bản thì bỏ qua thay vì đoán.
     ["Scripts.Game.Lighting Manager"]={[78]=true},
     ["Scripts.Game.Machine Animations.Gold Machine Anim"]={[43]=true},
@@ -2259,7 +2353,7 @@ local function startDeepOptimize()
                 return originalCollect(self,target,position,states.super or silent)
             end}
         end
-        while controller.active and states.super do
+        local function deepStep()
             if nativeOrb then applyProperties(nativeOrb,orbVisualOverrides) end
             if nativeWorldFX then applyProperties(nativeWorldFX,worldFXOverrides) end
             local now=os.clock()
@@ -2327,13 +2421,23 @@ local function startDeepOptimize()
             -- Không giữ geometry của world cũ sau khi map đã được dỡ.
             for instance,parent in pairs(parkedGeometry) do
                 if instance.Parent~=sceneVault then
+                    forgetArchivedRoot(instance)
                     releaseSceneProxy(instance)
                     -- Native đã Destroy hoặc tự nhận lại object: bỏ tham chiếu của phiên.
                     parkedGeometry[instance]=nil;deepMetrics.parked-=1
                 elseif not hasLiveSceneParent(parent) then
+                    forgetArchivedRoot(instance)
                     releaseSceneProxy(instance)
                     parkedGeometry[instance]=nil;deepMetrics.parked-=1
                     if instance.Parent==sceneVault then pcall(function()instance:Destroy()end) end
+                end
+            end
+            local archiveChecks=0
+            for root,parent in pairs(parkedGeometry) do
+                if not archiveAttempted[root] and isStaticArchiveContext(root,parent) then
+                    archiveChecks+=1
+                    if archiveStaticRoot(root,parent) or archiveChecks>=8 then break end
+                    -- Tối đa một root được nén hoặc8ứngviên bị loại/lượt5s.
                 end
             end
             for connection in pairs(suspendedCallbacks) do
@@ -2341,7 +2445,23 @@ local function startDeepOptimize()
                     suspendedCallbacks[connection]=nil;deepMetrics.suspended-=1
                 end
             end
-            task.wait(5)
+        end
+        local lastFailure,nextReport,failures=nil,0,0
+        while controller.active and states.super do
+            local success,problem=pcall(deepStep)
+            if success then
+                failures=0;lastFailure=nil
+            else
+                failures+=1
+                local message=tostring(problem)
+                if message~=lastFailure or os.clock()>=nextReport then
+                    warn("[Super Optimize] Cleanup retry: "..message)
+                    lastFailure=message;nextReport=os.clock()+30
+                end
+            end
+            -- Một nhánh game vừa unload không được làm chết cả vòng dọn.
+            -- Lỗi liên tục thì chậm lại, không tạo vòng exception/spam log.
+            task.wait(success and 5 or math.min(30,5*failures))
         end
     end)
 end
