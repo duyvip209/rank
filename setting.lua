@@ -509,7 +509,7 @@ local function progressStep()
         elseif os.clock()<pending.untilAt then return 0.5
         else session.purchase=nil;navigation.nextSend=os.clock()+3 end
     end
-    if variables.OpeningEgg and variables.OpeningEgg>0 then return 0.25 end
+    -- Pet receipt, not visual completion, releases farm/gate progression.
     local n=getTargetArea(world)
     if not n then return 1 end
     -- World travel owns movement if a higher world is already available.
@@ -554,7 +554,7 @@ local function progressStep()
             navigation.status=ok and accepted and "waiting_egg_unlock"or tostring(message or accepted or "unlock_rejected")
             return 0.5
         end
-        if variables.OpeningEgg and variables.OpeningEgg>0 or os.clock()<(session.hatchReadyAt or 0)then return 0.25 end
+        if os.clock()<(session.hatchReadyAt or 0)then return 0.25 end
         -- Off/rebirth/world may change while a dependency yields.
         if not navigation.buy or worlds.GetWorldNumber()~=world or (save.Get().Rebirths or 0)~=rebirth then return 0.5 end
         local pending={zone=n,count=count,pets=petAmount(data),hatched=data.EggsHatched,at=os.clock()}
@@ -2956,6 +2956,88 @@ local function startAntiAfk()
   end)
  end)
 end
+-- ==================== HATCH FX / ALWAYS ON ====================
+-- Chỉ bỏ trình diễn; callback native vẫn xử lý pet, MN_Sweep và CompletedHatching.
+local fastHatchStop
+local function startFastHatch()
+    local environment=getgenv()
+    local previous=environment.DuyDuyRankHatchFX
+    if type(previous)=="table"and type(previous.Stop)=="function"then previous.Stop()end
+    local control={active=true,skipped=0,status="waiting_frontend"}
+    local ownedEnv,original,wrapper
+    local function stop()
+        control.active=false
+        if control.thread then pcall(task.cancel,control.thread);control.thread=nil end
+        if ownedEnv and ownedEnv.PlayNormalEggAnimation==wrapper then
+            ownedEnv.PlayNormalEggAnimation=original
+        end
+        control.status="stopped"
+    end
+    control.Stop=stop
+    environment.DuyDuyRankHatchFX=control
+    fastHatchStop=stop
+    local function candidateEnvironment()
+        -- getsenv có thể trả bảng rỗng trên một số executor/client.
+        -- Environment của callback network là đường gọi thật đã xác minh.
+        if type(getconnections)=="function"and type(getfenv)=="function"then
+            local ok,connections=pcall(function()
+                local library=game:GetService("ReplicatedStorage"):FindFirstChild("Library")
+                local network=library and require(library.Client.Network)
+                return network and getconnections(network.Fired("Eggs_PlayOpenAnimation"))
+            end)
+            if ok then
+                for _,connection in ipairs(connections or {})do
+                    local fn=connection.Function
+                    if type(fn)=="function"then
+                        local okEnv,e=pcall(getfenv,fn)
+                        if okEnv and type(e)=="table"and type(e.PlayNormalEggAnimation)=="function"then return e end
+                    end
+                end
+            end
+        end
+        if type(getsenv)=="function"then
+            local player=game:GetService("Players").LocalPlayer
+            local scripts=player and player:FindFirstChild("PlayerScripts")
+            scripts=scripts and scripts:FindFirstChild("Scripts")
+            scripts=scripts and scripts:FindFirstChild("Game")
+            local frontend=scripts and scripts:FindFirstChild("Egg Opening Frontend")
+            if frontend then
+                local ok,e=pcall(getsenv,frontend)
+                if ok and type(e)=="table"and type(e.PlayNormalEggAnimation)=="function"then return e end
+            end
+        end
+    end
+    local function install()
+        local e=candidateEnvironment()
+        if not e then return false end
+        local saved=e.PlayNormalEggAnimation
+        wrapper=function(...)
+            if not control.active then return saved(...)end
+            control.skipped+=1
+        end
+        original=saved;ownedEnv=e
+        e.PlayNormalEggAnimation=wrapper
+        control.status="ready"
+        return true
+    end
+    local installedOK,installed=pcall(install)
+    if installedOK and installed then return end
+    control.thread=task.defer(function()
+        local attempts=0
+        while control.active do
+            attempts+=1
+            local ok,installed=pcall(install)
+            if ok and installed then control.thread=nil;return end
+            if attempts==5 then
+                control.status="unsupported_or_loading"
+                warn("[Rank / Hatch] Chưa tìm được hàm bỏ hoạt ảnh; sẽ thử lại khi game tải xong.")
+            end
+            task.wait(attempts<5 and 1 or 5)
+        end
+    end)
+end
+-- ==================== HATCH FX END ====================
+
 local api={}
 api.Defaults={FarmAutoTap=true,FarmInfinityPetSpeed=true,FarmFastFarm=true,
  FarmAutoCollectOrb=true,OptimizeDisableLootBoxes=true,OptimizeDisableObjects=true,
@@ -3033,6 +3115,7 @@ local function suppressGameUI(on)
  uiAddedConnection=pg.ChildAdded:Connect(hide)
 end
 function api.Stop()
+ if fastHatchStop then fastHatchStop();fastHatchStop=nil end
  if antiAfkStop then antiAfkStop();antiAfkStop=nil end
  restoreGameUI()
  for flag in pairs(api.Defaults) do
@@ -3086,6 +3169,7 @@ function api.Configure(config,gui)
  -- Nội bộ: rank.lua điều phối các worker phụ thuộc AutoRank, UI chỉ nối control.
  all.RankBackground={duy=function(on)api.SetRankMode(on)end}
  startAntiAfk()
+ startFastHatch()
  return all
 end
 return api
