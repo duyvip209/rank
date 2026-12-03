@@ -735,12 +735,41 @@ features.FarmTeleToBestWorld = teleportFeature(function(on)
     end)
 end)
 
--- Mỗi lần bật, thử lần lượt các ID từ 1 đến 99.
+-- Chỉ mua slot kế tiếp được rank cho phép; không quét remote ID 1..99 mãi.
 local function updSlot(key, on, remote)
-    local id = 0
+    local slotSave=require(client.Save)
+    local slotRanks=require(client.RankCmds)
+    local slotBundles=require(client.Parent.Util.EggSlotBundles)
+    local slotBalance=require(client.Parent.Balancing)
+    local slotCurrency=require(client.CurrencyCmds)
+    local lastId,nextRetry=nil,0
     run(key, on, 0.5, function()
-        id = id % 99 + 1
-        pcall(net.Invoke, remote, id)
+        local data=slotSave.Get()
+        if not data then return 3 end
+        local id,cost
+        if key=="petSlot" then
+            local purchased=data.PetSlotsPurchased
+            if type(purchased)~="number" then return 3 end
+            id=purchased+1
+            if id>slotRanks.GetMaxPurchasableEquipSlots() then return 5 end
+            cost=slotBalance.CalcPetSlotPrice(id)
+        else
+            local purchased=data.EggSlotsPurchased
+            if type(purchased)~="number" then return 3 end
+            for _,bundle in pairs(slotBundles.All()) do
+                if bundle.Start==purchased+1 then
+                    id=bundle.End;cost=0
+                    for number=bundle.Start,bundle.End do cost+=slotBalance.CalcEggSlotPrice(number) end
+                    break
+                end
+            end
+            if not id or id>slotRanks.GetMaxPurchasableEggSlots() then return 5 end
+        end
+        if not slotCurrency.CanAfford("Diamonds",cost) then return 3 end
+        if id==lastId and os.clock()<nextRetry then return end
+        -- Chờ Save xác nhận; timeout trước khi thử lại kết quả chưa rõ.
+        lastId,nextRetry=id,os.clock()+10
+        net.Invoke(remote,id)
     end)
 end
 
@@ -1640,6 +1669,8 @@ local processing = false
 local syncItemPopups
 local deepJob
 local nativeVariables
+local nativeOrb
+local orbVisualOverrides
 local parkedGeometry = {}
 -- Kho cảnh nằm ngoài DataModel: một nơi quản lý các nhánh đã tách và phục hồi.
 local sceneVault = Instance.new("Folder")
@@ -2124,6 +2155,7 @@ local function stopDeepOptimize()
     restoreGeometry()
     table.clear(watchedEffects)
     if nativeVariables then applyProperties(nativeVariables,{}) end
+    if nativeOrb then applyProperties(nativeOrb,{}) end
     deepMetrics.nativePotato=false
 end
 local function startDeepOptimize()
@@ -2137,7 +2169,21 @@ local function startDeepOptimize()
             return require(game:GetService("ReplicatedStorage").Library.Variables)
         end)
         if ok and type(value)=="table" then nativeVariables=value end
+        local orbOK,orbClass=pcall(function()
+            return require(game:GetService("ReplicatedStorage").Library.Client.OrbCmds.Orb)
+        end)
+        if orbOK and type(orbClass)=="table" and type(orbClass.Collect)=="function"
+            and type(orbClass.RenderParticles)=="function" then
+            nativeOrb=orbClass
+            local originalCollect=orbClass.Collect
+            -- Native v639: tham số cuối chỉ bỏ reward billboard/sound.
+            -- Giữ nguyên Collect, RenderStepped, physics, combine và ack của OrbCmds.
+            orbVisualOverrides={RenderParticles=function()end,Collect=function(self,target,position,silent)
+                return originalCollect(self,target,position,states.super or silent)
+            end}
+        end
         while controller.active and states.super do
+            if nativeOrb then applyProperties(nativeOrb,orbVisualOverrides) end
             -- Chỉ nhân vật local được giữ để di chuyển, farm và nhận dữ liệu.
             -- Nhịp chậm còn bắt được Character đã Parent trước khi Player.Character cập nhật.
             for _,player in ipairs(players:GetPlayers()) do
