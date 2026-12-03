@@ -2856,10 +2856,24 @@ local hidden=setmetatable({},{__mode="k"})
 local uiConnections={}
 local uiAddedConnection
 local protectedGui
--- [RANK-CORE-UI] Super ẩn thanh Roblox và lưu trạng thái để khôi phục khi tắt.
+-- [RANK-CORE-UI] Super xóa UI gốc; rejoin mới khôi phục các Instance đã Destroy.
 local coreStates={}
 local topbarState
+local coreAddedConnection
+local coreCleanupGeneration=0
+local function clearCoreObject(object)
+ if protectedGui and (object==protectedGui or object:IsDescendantOf(protectedGui)) then return end
+ if protectedGui and protectedGui:IsDescendantOf(object) then
+  -- Giữ đường dẫn tới stats, chỉ dọn những nhánh khác.
+  for _,child in ipairs(object:GetChildren()) do clearCoreObject(child) end
+  return
+ end
+ local ok,problem=pcall(function()object:Destroy()end)
+ if not ok then warn("[Super Optimize] Không xóa được CoreGui child: "..tostring(problem)) end
+end
 local function restoreCoreUI(reveal)
+ coreCleanupGeneration+=1
+ if coreAddedConnection then coreAddedConnection:Disconnect();coreAddedConnection=nil end
  local starter=game:GetService("StarterGui")
  for kind,enabled in pairs(coreStates) do pcall(function()starter:SetCoreGuiEnabled(kind,enabled)end) end
  table.clear(coreStates)
@@ -2881,6 +2895,18 @@ local function suppressCoreUI()
   topbarState=value
   pcall(function()starter:SetCore("TopbarEnabled",false)end)
  end
+ local core=game:GetService("CoreGui")
+ coreCleanupGeneration+=1
+ local generation=coreCleanupGeneration
+ coreAddedConnection=core.DescendantAdded:Connect(function(object)
+  if protectedGui and (object==protectedGui or object:IsDescendantOf(protectedGui)) then return end
+  task.defer(function()
+   if generation~=coreCleanupGeneration or not object:IsDescendantOf(core) then return end
+   local parent=object.Parent
+   if parent==core or (protectedGui and protectedGui:IsDescendantOf(parent)) then clearCoreObject(object) end
+  end)
+ end)
+ for _,object in ipairs(core:GetChildren()) do clearCoreObject(object) end
 end
 local function restoreGameUI()
  restoreCoreUI()
