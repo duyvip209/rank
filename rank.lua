@@ -15,33 +15,44 @@ local dir = require(lib.Directory)
 local ranks = require(lib.Util.RanksUtil)
 local job
 
--- Rank / Tự nhận thưởng rank
-features.RankAutoClaimReward = {
-    duy = function(on)
-        if job then task.cancel(job); job = nil end
+-- [FIXED-RANK-REWARDS] Cache fixed thresholds per rank; only read Save rank progress.
+local rankRewardSchedules={}
+local function rankRewardStep()
+    local data=save.Get()
+    if not data then return end
+    local id=ranks.RankIDFromNumber(data.Rank)
+    local definition=id and dir.Ranks[id]
+    if not definition then return end
+    local schedule=rankRewardSchedules[id]
+    if not schedule then
+        schedule={};local stars=0
+        for index,reward in ipairs(definition.Rewards)do
+            stars+=reward.StarsRequired
+            schedule[#schedule+1]={index=index,stars=stars}
+        end
+        rankRewardSchedules[id]=schedule
+    end
+    for _,reward in ipairs(schedule)do
+        if reward.stars>(data.RankStars or 0)then break end
+        if (data.RedeemedRankRewards or {})[tostring(reward.index)]==nil then
+            pcall(net.Fire,"Ranks_ClaimReward",reward.index)
+            break
+        end
+    end
+end
+features.RankAutoClaimReward={
+    duy=function(on)
+        if job then task.cancel(job);job=nil end
         if not on then return end
-
-        job = task.defer(function()
+        job=task.defer(function()
             while true do
-                local data = save.Get()
-                local id = data and ranks.RankIDFromNumber(data.Rank)
-                local rank = id and dir.Ranks[id]
-                if rank then
-                    local stars = 0
-                    for i, reward in ipairs(rank.Rewards) do
-                        stars += reward.StarsRequired
-                        if stars > data.RankStars then break end
-                        if data.RedeemedRankRewards[tostring(i)] == nil then
-                            net.Fire("Ranks_ClaimReward", i)
-                            break
-                        end
-                    end
-                end
-                task.wait(2)
+                pcall(rankRewardStep)
+                task.wait(5)
             end
         end)
     end,
 }
+-- [FIXED-RANK-REWARDS] END
 
 -- Auto rank quest / Khu vực và cấu hình
 local player = game:GetService("Players").LocalPlayer
@@ -219,7 +230,8 @@ local function runQuest(quest, action)
     local repeatSummon = quest.kind == "coinJar" or quest.kind == "comet"
         or quest.kind == "pinata" or quest.kind == "luckyBlock"
     local fastRepeat = repeatSummon or quest.kind == "eggs" or quest.kind == "legendary"
-    local actionInterval = repeatSummon and 0.5 or (fastRepeat and 0 or (quest.interval or 3))
+    local hatchQuest=quest.kind=="eggs"or quest.kind=="legendary"
+    local actionInterval=repeatSummon and 0.5 or (hatchQuest and math.max(0.5,eggs.ComputeDebounce())or (quest.interval or 3))
     local nextAttempt = 0
     local sentAtProgress
     local lastMessage
@@ -268,7 +280,7 @@ local function runQuest(quest, action)
                 end
             end
         end
-        task.wait(repeatSummon and 0.25 or (fastRepeat and 0 or 0.25))
+        task.wait(0.25)
     end
 end
 
