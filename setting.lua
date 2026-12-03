@@ -67,6 +67,241 @@ end
 end)()
 local moduleFactories={}
 
+-- [RANK-SCENE-ACCESS] Live references shared by native and our workers.
+-- Keep native Save/frontend data; relocate only folders whose callers were verified.
+local sceneAccess
+moduleFactories.sceneAccess=function()
+    local rs=game:GetService("ReplicatedStorage")
+    local frontend=require(rs.Library.Client.BreakableFrontend)
+    local records,cache={},{}
+    local active,enabled=true,false
+    local wanted=false
+    local rootConnection,workspaceConnection,refreshJob,watchedRoot
+    local vault,folderEnvironment,previousFolderGetter,folderGetter
+    local optionalConstructors
+    local metrics={moves=0,forwarded=0,restores=0,status="idle"}
+    local access={}
+    local function live(object)return object~=nil and object.Parent~=nil end
+    local function things()return workspace:FindFirstChild("__THINGS")end
+    local function stopWatching()
+        if rootConnection then rootConnection:Disconnect();rootConnection=nil end
+        if workspaceConnection then workspaceConnection:Disconnect();workspaceConnection=nil end
+        if refreshJob then pcall(task.cancel,refreshJob);refreshJob=nil end
+        watchedRoot=nil
+    end
+    local function watchFolders()
+        local function refreshSoon()
+            if refreshJob or not active or not wanted then return end
+            refreshJob=task.defer(function()
+                refreshJob=nil
+                if active and wanted then access.SetEnabled(true)end
+            end)
+        end
+        if not workspaceConnection then
+            workspaceConnection=workspace.ChildAdded:Connect(function(root)
+                if root.Name=="__THINGS"then refreshSoon()end
+            end)
+        end
+        local root=things()
+        if root~=watchedRoot then
+            if rootConnection then rootConnection:Disconnect();rootConnection=nil end
+            watchedRoot=root
+            if root then rootConnection=root.ChildAdded:Connect(function(branch)
+                if branch.Name=="Breakables"or branch.Name=="Orbs"or branch.Name=="Lootboxes"
+                    or branch.Name=="Pets"or branch.Name=="PetsHidden"then refreshSoon()end
+            end)end
+        end
+    end
+    function access.GetBranch(name)
+        local record=records[name]
+        if record and live(record.root)then return record.root end
+        local cached=cache[name]
+        if live(cached)then return cached end
+        local root=things()
+        local branch=root and root:FindFirstChild(name)
+        if not branch then
+            local stored=rs:FindFirstChild("__THINGS")
+            branch=stored and stored:FindFirstChild(name)
+            if not branch and name=="Breakables"then
+                local trash=rs:FindFirstChild("trash")
+                branch=trash and trash:FindFirstChild(name)
+            end
+        end
+        cache[name]=branch
+        return branch
+    end
+    function access.GetBreakables()return access.GetBranch("Breakables")end
+    function access.RememberBranch(name,branch)
+        if active and branch and branch.Name==name then cache[name]=branch end
+    end
+    local function restoreGetter()
+        if folderEnvironment and folderEnvironment.GetBreakableFolder==folderGetter then
+            folderEnvironment.GetBreakableFolder=previousFolderGetter
+        end
+        folderEnvironment,previousFolderGetter,folderGetter=nil,nil,nil
+    end
+    local function installGetter()
+        if folderGetter then return true end
+        if type(getfenv)~="function"then return false,"getfenv unavailable"end
+        local ok,environment=pcall(getfenv,frontend.Get)
+        local original=ok and type(environment)=="table"and environment.GetBreakableFolder
+        if type(original)~="function"then return false,"native folder getter unavailable"end
+        folderEnvironment,previousFolderGetter=environment,original
+        folderGetter=function(...)
+            local found=active and access.GetBreakables()
+            if found then return found end
+            return original(...)
+        end
+        local assigned=pcall(function()environment.GetBreakableFolder=folderGetter end)
+        return assigned and environment.GetBreakableFolder==folderGetter
+    end
+    local function restoreBranches()
+        for name,record in pairs(records)do
+            record.forward:Disconnect()
+            if live(record.root)and live(record.parent)then
+                for _,child in ipairs(record.proxy:GetChildren())do child.Parent=record.root end
+                if record.root.Parent==vault then record.root.Parent=record.parent end
+            elseif record.root.Parent==vault then
+                record.root:Destroy()
+            end
+            -- Never discard objects which arrived at a proxy after its original was destroyed.
+            if #record.proxy:GetChildren()==0 then record.proxy:Destroy()end
+            cache[name]=live(record.root)and record.root or nil
+            records[name]=nil;metrics.restores+=1
+        end
+        if vault and #vault:GetChildren()==0 then vault:Destroy();vault=nil end
+    end
+    local function park(name)
+        if records[name]and live(records[name].root)then return true end
+        local root=things()
+        local branch=access.GetBranch(name)
+        -- Leave another script's relocated folders untouched.
+        if not root or not branch or branch.Parent~=root then return false end
+        if not vault then
+            vault=Instance.new("Folder");vault.Name="DuyDuyRankRuntime";vault.Parent=rs
+        end
+        local proxy=Instance.new(branch.ClassName);proxy.Name=branch.Name
+        local record={root=branch,parent=root,proxy=proxy}
+        records[name]=record;cache[name]=branch
+        record.forward=proxy.ChildAdded:Connect(function(child)
+            -- Finish the engine's original parenting transaction before forwarding.
+            task.defer(function()
+                if active and enabled and child.Parent==proxy and live(branch)then
+                    child.Parent=branch
+                    if child.Parent==branch then metrics.forwarded+=1 end
+                end
+            end)
+        end)
+        -- No yield between removal and publishing the compatibility path.
+        local ok,problem=pcall(function()branch.Parent=vault;proxy.Parent=root end)
+        if not ok then
+            record.forward:Disconnect();records[name]=nil
+            if live(branch)and branch.Parent==vault and live(root)then branch.Parent=root end
+            proxy:Destroy()
+            metrics.status="move_failed: "..tostring(problem)
+            return false
+        end
+        metrics.moves+=1
+        return true
+    end
+    local function holdsFolder(fn,branch)
+        if type(fn)~="function"or not debug or type(debug.getupvalues)~="function"then return false end
+        local ok,values=pcall(debug.getupvalues,fn)
+        if ok then for _,value in pairs(values)do if value==branch then return true end end end
+        return false
+    end
+    local function findFolderReader(seeds,branch)
+        if not debug or type(debug.getupvalues)~="function"then return nil end
+        local queue,seen={},{}
+        for _,fn in ipairs(seeds)do if type(fn)=="function"then queue[#queue+1]={fn,0}end end
+        local index=1
+        while index<=#queue and index<=64 do
+            local row=queue[index];index+=1
+            local fn,depth=row[1],row[2]
+            if not seen[fn]then
+                seen[fn]=true
+                local ok,values=pcall(debug.getupvalues,fn)
+                if ok then for _,value in pairs(values)do
+                    if value==branch then return fn end
+                    if depth<2 and type(value)=="function"and not seen[value]then
+                        queue[#queue+1]={value,depth+1}
+                    end
+                end end
+            end
+        end
+    end
+    local function parkOptional()
+        optionalConstructors=optionalConstructors or {}
+        local client=rs.Library.Client
+            -- Require BEFORE moving their folders; new() keeps the exact folder as upvalue.
+            for _,name in ipairs({"Orbs","Lootboxes","Pets","PetsHidden"})do
+                local branch=access.GetBranch(name)
+                if not optionalConstructors[name]and branch and branch.Parent==things()then
+                    local ok,module=pcall(function()
+                        if name=="Orbs"then return require(client.OrbCmds.Orb)end
+                        if name=="Lootboxes"then return require(client.LootboxCmds.LootboxAnimation)end
+                        return require(client.CustomPet)
+                    end)
+                    if ok and type(module)=="table"then
+                        optionalConstructors[name]=name=="PetsHidden"and findFolderReader(
+                            {module.new,module.BuildModel,module.RefreshVisibility,module.SetVisible},branch)or module.new
+                    end
+                end
+            end
+        for name,constructor in pairs(optionalConstructors)do
+            local branch=access.GetBranch(name)
+            if branch and holdsFolder(constructor,branch)then park(name)end
+        end
+    end
+    function access.SetEnabled(on)
+        if not active then return false end
+        on=on==true
+        wanted=on
+        if not on then
+            stopWatching()
+            enabled=false;restoreBranches();restoreGetter()
+            optionalConstructors=nil;metrics.status="idle"
+            return true
+        end
+        watchFolders()
+        if enabled and not(records.Breakables and live(records.Breakables.root)
+            and records.Breakables.parent==things()and live(records.Breakables.parent))then
+            enabled=false;restoreBranches();restoreGetter()
+        end
+        if not enabled then
+            local root=things()
+            local branch=access.GetBreakables()
+            if not root or not branch or branch.Parent~=root then
+                metrics.status="waiting_for_native_folder";return false
+            end
+            local ok,why=installGetter()
+            if not ok then restoreGetter();metrics.status=why or "getter_install_failed";return false end
+            enabled=true
+            if not park("Breakables")then
+                enabled=false;restoreBranches();restoreGetter();return false
+            end
+        end
+        parkOptional()
+        metrics.status="dynamic_folders_outside_workspace"
+        return true
+    end
+    function access.IsEnabled()return enabled end
+    function access.Metrics()
+        local result=table.clone(metrics)
+        result.enabled=enabled;result.branches={}
+        for name,record in pairs(records)do
+            result.branches[name]=live(record.root)and record.root:GetFullName()or "unloaded"
+        end
+        return result
+    end
+    function access.Stop()
+        if not active then return end
+        access.SetEnabled(false);active=false;table.clear(cache)
+    end
+    return access
+end
+-- [RANK-SCENE-ACCESS] END
+
 -- ==================== FARM ====================
 moduleFactories.farm=function()
 local features = {}
@@ -163,8 +398,12 @@ local function includeTarget(model)
 end
 
 local function refreshTargetPool(zone)
-    local things = workspace:FindFirstChild("__THINGS")
-    local folder = things and things:FindFirstChild("Breakables")
+    local folder
+    if sceneAccess then folder=sceneAccess.GetBreakables()
+    else
+        local things=workspace:FindFirstChild("__THINGS")
+        folder=things and things:FindFirstChild("Breakables")
+    end
     if not folder then
         if targetPool.folder then resetTargetPool() end
         return nil
@@ -1697,6 +1936,10 @@ local first, last = 1, 0
 local processing = false
 local syncItemPopups
 local deepJob
+local deepStarted=false
+local deepConnections,deepTimers={},{}
+local disabledGuiScripts={}
+local scheduleDeepReconcile
 local nativeVariables
 local nativeOrb
 local orbVisualOverrides
@@ -1704,13 +1947,14 @@ local nativeWorldFX
 local worldFXOverrides
 local pendingCosmetics=setmetatable({}, {__mode="k"})
 local parkedGeometry = {}
--- Kho cảnh nằm ngoài DataModel: một nơi quản lý các nhánh đã tách và phục hồi.
+-- Kho cảnh ngoài Workspace; giữ tham chiếu để native tiếp tục dùng và có thể phục hồi.
 local sceneVault = Instance.new("Folder")
 sceneVault.Name = "DuyDuyRankSceneVault"
 sceneVault.Parent = game:GetService("ReplicatedStorage")
 local eggSceneRoots={CustomEggs=true,RenderedEggs=true,ZoneEggs=true,InfinityEggs=true}
 local sceneProxies=setmetatable({}, {__mode="k"})
 local parkedProxies={}
+local proxyConnections={}
 local sceneInstancing = require(game:GetService("ReplicatedStorage").Library.Client.InstancingCmds)
 local sceneEnterConnection
 local suspendedCallbacks = {}
@@ -2026,7 +2270,18 @@ local function trackCosmeticHost(instance)
     if debris and debris.Name=="__DEBRIS" and debris.Parent==workspace
         and root.Anchored and not root.CanCollide
         and root:FindFirstChildWhichIsA("BillboardGui") then
-        if not pendingCosmetics[root] then pendingCosmetics[root]=os.clock() end
+        if not pendingCosmetics[root] then
+            pendingCosmetics[root]=true
+            local timer
+            timer=task.delay(10,function()
+                deepTimers[timer]=nil;pendingCosmetics[root]=nil
+                if controller.active and states.super and root.Parent==debris
+                    and root.Anchored and not root.CanCollide then
+                    root:Destroy();deepMetrics.expiredCosmetics+=1
+                end
+            end)
+            deepTimers[timer]=true
+        end
     end
 end
 
@@ -2097,7 +2352,9 @@ end
 local function isRankSceneryRoot(instance)
     local parent=instance.Parent
     if not parent or sceneProxies[instance] then return false end
-    if parent.Name=="__THINGS" and parent.Parent==workspace and eggSceneRoots[instance.Name] then
+    if parent.Name=="__THINGS"and parent.Parent==workspace
+        and (eggSceneRoots[instance.Name]or instance.Name=="BalloonGifts"or instance.Name=="VictoryScene"
+            or instance.Name=="HiddenPresents"or(instance.Name=="Instances"and sceneInstancing.GetInstanceID()==nil))then
         return instance:IsA("Folder") or instance:IsA("Model")
     end
     -- BreakableFrontend giữ tham chiếu trực tiếp tới particleHost/HUDAdornee.
@@ -2107,6 +2364,11 @@ local function isRankSceneryRoot(instance)
             and instance.Anchored and not instance.CanCollide
     end
     if isMapZone(parent) then return not requiredZoneBranches[instance.Name] end
+    -- Rank uses remote machines and surveyed gate/egg coordinates instead of prompts.
+    if parent.Name=="INTERACT"and isMapZone(parent.Parent)then
+        return instance.Name~="BREAK_ZONES"and instance.Name~="BREAKABLE_SPAWNS"
+            and instance.Name~="SPAWNS"and instance.Name~="Teleports"
+    end
     if (parent.Name=="PARTS" or parent.Name=="PARTS_LOD") and isMapZone(parent.Parent) then
         return not requiredSceneryChildren[instance.Name]
     end
@@ -2135,6 +2397,7 @@ local function isExteriorRoot(instance)
         or name=="PSX Hall" or name=="PSX Portal"
 end
 local function canParkGeometry(instance)
+    if sceneProxies[instance]then return false end
     if states.super and (isExteriorRoot(instance) or isRankSceneryRoot(instance) or isOtherCharacter(instance)) then return true end
     if not states.super or not instance:IsA("BasePart") or not instance.Anchored
         or instance.CanCollide or #instance:GetChildren()>0 or not isMapGeometry(instance) then return false end
@@ -2154,24 +2417,34 @@ end
 local function parkGeometry(instance)
     if not canParkGeometry(instance) then return false end
     local parent=instance.Parent
+    if sceneAccess and parent.Name=="__THINGS"and parent.Parent==workspace then
+        sceneAccess.RememberBranch(instance.Name,instance)
+    end
     local ok=pcall(function()instance.Parent=sceneVault end)
     if ok and instance.Parent==sceneVault then
         parkedGeometry[instance]=parent
-        if parent.Name=="__THINGS" and parent.Parent==workspace and eggSceneRoots[instance.Name] then
+        if parent.Name=="__THINGS"and parent.Parent==workspace then
             -- Native đã giữ tham chiếu vẫn đọc được root gốc trong storage.
             -- Giữ đường dẫn để caller tải muộn không mắc WaitForChild vô hạn.
             local proxy=Instance.new("Folder")
             proxy.Name=instance.Name
             sceneProxies[proxy]=true
             parkedProxies[instance]=proxy
+            proxyConnections[instance]=proxy.ChildAdded:Connect(function(child)
+                task.defer(function()
+                    if controller.active and states.super and instance.Parent==sceneVault and child.Parent==proxy then child.Parent=instance end
+                end)
+            end)
             proxy.Parent=parent
         end
         deepMetrics.parked+=1
+        if scheduleDeepReconcile and (parent.Name=="PARTS"or parent.Name=="PARTS_LOD")then scheduleDeepReconcile()end
         return true
     end
     return false
 end
 local function releaseSceneProxy(instance)
+    if proxyConnections[instance]then proxyConnections[instance]:Disconnect();proxyConnections[instance]=nil end
     local proxy=parkedProxies[instance]
     if not proxy then return end
     if proxy.Parent then
@@ -2272,7 +2545,7 @@ local function restoreArchivedRoot(root)
 end
 local function restoreGeometry(plotsOnly)
     for instance,parent in pairs(parkedGeometry) do
-        if plotsOnly and parent.Name~="Plots" then continue end
+        if plotsOnly and parent.Name~="Plots"and instance.Name~="Instances"then continue end
         if not restoreArchivedRoot(instance) then continue end
         releaseSceneProxy(instance)
         -- Map/world cũ đã unload: không dựng lại geometry của world đó.
@@ -2337,165 +2610,172 @@ local function suspendCosmeticCallbacks()
     end
 end
 local function stopDeepOptimize()
+    deepStarted=false
     if deepJob then pcall(task.cancel,deepJob);deepJob=nil end
+    for _,connection in ipairs(deepConnections)do connection:Disconnect()end
+    table.clear(deepConnections)
+    for timer in pairs(deepTimers)do pcall(task.cancel,timer)end
+    table.clear(deepTimers)
+    scheduleDeepReconcile=nil
     if sceneEnterConnection then sceneEnterConnection:Disconnect();sceneEnterConnection=nil end
-    for instance in pairs(effectGuards) do removeEffectGuard(instance) end
+    for instance in pairs(effectGuards)do removeEffectGuard(instance)end
     restoreCallbacks()
     restoreGeometry()
     table.clear(watchedEffects)
-    if nativeVariables then applyProperties(nativeVariables,{}) end
-    if nativeOrb then applyProperties(nativeOrb,{}) end
-    if nativeWorldFX then applyProperties(nativeWorldFX,{}) end
+    if nativeVariables then applyProperties(nativeVariables,{})end
+    if nativeOrb then applyProperties(nativeOrb,{})end
+    if nativeWorldFX then applyProperties(nativeWorldFX,{})end
     table.clear(pendingCosmetics)
+    for script in pairs(disabledGuiScripts)do applyProperties(script,{})end
+    table.clear(disabledGuiScripts)
+    deepMetrics.disabledGuiScripts=0
     deepMetrics.nativePotato=false
 end
 local function startDeepOptimize()
-    if deepJob then return end
-    -- Trả nhà event khi vào instance; không bắt native chờ mô hình đã cất.
+    if deepStarted then return end
+    deepStarted=true
     if sceneInstancing.InstanceGlobalEnter then
         sceneEnterConnection=sceneInstancing.InstanceGlobalEnter:Connect(function()restoreGeometry(true)end)
     end
-    deepJob=task.defer(function()
-        local ok,value=pcall(function()
-            return require(game:GetService("ReplicatedStorage").Library.Variables)
+    local function connect(signal,fn)
+        local connection=signal:Connect(fn)
+        deepConnections[#deepConnections+1]=connection
+        return connection
+    end
+    local scripts=localPlayer:FindFirstChild("PlayerScripts")
+    scripts=scripts and scripts:FindFirstChild("Scripts")
+    local guiScripts=scripts and scripts:FindFirstChild("GUIs")
+    local function disableGuiScript(script)
+        if script:IsA("LocalScript")and not disabledGuiScripts[script]then
+            disabledGuiScripts[script]=true
+            applyProperties(script,{Disabled=true})
+            deepMetrics.disabledGuiScripts=(deepMetrics.disabledGuiScripts or 0)+1
+        end
+    end
+    if guiScripts then
+        -- A single initial pass; Game/Core scripts, Save, Network and hatch frontend stay alive.
+        for _,script in ipairs(guiScripts:GetDescendants())do disableGuiScript(script)end
+        connect(guiScripts.DescendantAdded,disableGuiScript)
+    end
+    local playerConnections={}
+    local function preparePlayer(player)
+        if player==localPlayer or playerConnections[player]then return end
+        playerConnections[player]=connect(player.CharacterAdded,function(character)
+            task.defer(function()
+                if controller.active and states.super and character.Parent==workspace then parkGeometry(character)end
+            end)
         end)
-        if ok and type(value)=="table" then nativeVariables=value end
-        local fxOK,fx=pcall(function()
-            return require(game:GetService("ReplicatedStorage").Library.Client.WorldFX)
-        end)
-        if fxOK and type(fx)=="table" then
-            nativeWorldFX=fx
-            local function skipWorldFX()deepMetrics.blockedWorldFX+=1 end
-            worldFXOverrides={}
-            -- v639: chỉ tạo Billboard/Tween, không gửi network hay cấp tiền/vật phẩm.
-            for _,name in ipairs({"AddCurrency","Damage","RewardBillboard","Poof","SmallPuff"}) do
-                if type(fx[name])=="function" then worldFXOverrides[name]=skipWorldFX end
+        if player.Character then parkGeometry(player.Character)end
+    end
+    local ok,value=pcall(function()return require(game.ReplicatedStorage.Library.Variables)end)
+    if ok and type(value)=="table"then
+        nativeVariables=value;applyProperties(nativeVariables,{PotatoMode=true})
+        deepMetrics.nativePotato=nativeVariables.PotatoMode==true
+    end
+    local fxOK,fx=pcall(function()return require(game.ReplicatedStorage.Library.Client.WorldFX)end)
+    if fxOK and type(fx)=="table"then
+        nativeWorldFX=fx;worldFXOverrides={}
+        local function skipWorldFX()deepMetrics.blockedWorldFX+=1 end
+        for _,name in ipairs({"AddCurrency","Damage","RewardBillboard","Poof","SmallPuff"})do
+            if type(fx[name])=="function"then worldFXOverrides[name]=skipWorldFX end
+        end
+        applyProperties(nativeWorldFX,worldFXOverrides)
+    end
+    local orbOK,orbClass=pcall(function()return require(game.ReplicatedStorage.Library.Client.OrbCmds.Orb)end)
+    if orbOK and type(orbClass)=="table"and type(orbClass.Collect)=="function"
+        and type(orbClass.RenderParticles)=="function"then
+        nativeOrb=orbClass
+        local originalCollect=orbClass.Collect
+        orbVisualOverrides={RenderParticles=function()end,Collect=function(self,target,position,silent)
+            return originalCollect(self,target,position,states.super or silent)
+        end}
+        applyProperties(nativeOrb,orbVisualOverrides)
+    end
+    local function reconcile()
+        deepMetrics.reconciles=(deepMetrics.reconciles or 0)+1
+        -- Only records touched by reparent/unload; no Workspace, player or emitter rescan.
+        for instance,parent in pairs(parkedGeometry)do
+            if instance.Parent~=sceneVault or not hasLiveSceneParent(parent)then
+                forgetArchivedRoot(instance);releaseSceneProxy(instance)
+                parkedGeometry[instance]=nil;deepMetrics.parked-=1
+                if instance.Parent==sceneVault then pcall(function()instance:Destroy()end)end
             end
         end
-        local orbOK,orbClass=pcall(function()
-            return require(game:GetService("ReplicatedStorage").Library.Client.OrbCmds.Orb)
-        end)
-        if orbOK and type(orbClass)=="table" and type(orbClass.Collect)=="function"
-            and type(orbClass.RenderParticles)=="function" then
-            nativeOrb=orbClass
-            local originalCollect=orbClass.Collect
-            -- Native v639: tham số cuối chỉ bỏ reward billboard/sound.
-            -- Giữ nguyên Collect, RenderStepped, physics, combine và ack của OrbCmds.
-            orbVisualOverrides={RenderParticles=function()end,Collect=function(self,target,position,silent)
-                return originalCollect(self,target,position,states.super or silent)
-            end}
-        end
-        local function deepStep()
-            if nativeOrb then applyProperties(nativeOrb,orbVisualOverrides) end
-            if nativeWorldFX then applyProperties(nativeWorldFX,worldFXOverrides) end
-            local now=os.clock()
-            for root,proxy in pairs(parkedProxies) do
-                if root.Parent==sceneVault and proxy.Parent then
-                    for _,child in ipairs(proxy:GetChildren()) do child.Parent=root end
-                end
-            end
-            -- Native đặt tên ParticleHost sau khi Parent; DescendantAdded có thể thấy tên cũ.
-            -- Sửa các root tải muộn theo nhịp5s, không GetDescendants toàn cảnh.
-            local debris=workspace:FindFirstChild("__DEBRIS")
-            if debris then for _,host in ipairs(debris:GetChildren()) do
-                if host.Name:match("^ParticleHost_%d+$") then parkGeometry(host) end
-            end end
-            local things=workspace:FindFirstChild("__THINGS")
-            local portals=things and things:FindFirstChild("Instances")
-            if portals then for _,model in ipairs(portals:GetChildren()) do
-                local teleports=model:FindFirstChild("Teleports")
-                if teleports then for _,portal in ipairs(teleports:GetChildren()) do
-                    local emitter=portal:FindFirstChild("sparkles")
-                    if emitter and isPortalParticle(emitter) then
-                        if emitter.Rate~=0 then emitter:Clear() end
-                        applyProperties(emitter,hiddenPortalParticles)
-                    end
-                end end
-            end end
-            for host,created in pairs(pendingCosmetics) do
-                if not host:IsDescendantOf(workspace) then pendingCosmetics[host]=nil
-                elseif now-created>=10 then
-                    pendingCosmetics[host]=nil
-                    if host.Name=="RewardBillboard" and host.Anchored and not host.CanCollide then
-                        host:Destroy();deepMetrics.expiredCosmetics+=1
-                    end
-                end
-            end
-            -- Chỉ nhân vật local được giữ để di chuyển, farm và nhận dữ liệu.
-            -- Nhịp chậm còn bắt được Character đã Parent trước khi Player.Character cập nhật.
-            for _,player in ipairs(players:GetPlayers()) do
-                local character=player.Character
-                if player~=localPlayer and character and character.Parent==workspace then parkGeometry(character) end
-            end
-            if sceneInstancing.GetInstanceID()~=nil then restoreGeometry(true)
-            else
-                local things=workspace:FindFirstChild("__THINGS")
-                local plots=things and things:FindFirstChild("Plots")
-                if plots then for _,plot in ipairs(plots:GetChildren()) do parkGeometry(plot) end end
-            end
-            -- Dùng nhánh low-detail sẵn của game: bỏ pet người khác, particle,
-            -- frontend trứng/máy; vẫn giữ PlayerPet/Networking/ack hatch.
-            if nativeVariables then
-                applyProperties(nativeVariables,{PotatoMode=true})
-                deepMetrics.nativePotato=nativeVariables.PotatoMode==true
-            end
-            suspendCosmeticCallbacks()
-            -- Một số bộ dựng cảnh bật lại emitter cũ sau lượt quét ban đầu.
-            -- Kiểm tra theo nhịp chậm, không tạo listener cho từng hiệu ứng.
-            for instance in pairs(watchedEffects) do
-                if not instance:IsDescendantOf(workspace) and not instance:IsDescendantOf(lighting) then
-                    watchedEffects[instance]=nil
-                else
-                    local ok,value=readProperty(instance,"Enabled")
-                    if ok and value==true then guardReactivatedEffect(instance) end
-                end
-            end
-            -- Không giữ geometry của world cũ sau khi map đã được dỡ.
-            for instance,parent in pairs(parkedGeometry) do
-                if instance.Parent~=sceneVault then
-                    forgetArchivedRoot(instance)
-                    releaseSceneProxy(instance)
-                    -- Native đã Destroy hoặc tự nhận lại object: bỏ tham chiếu của phiên.
-                    parkedGeometry[instance]=nil;deepMetrics.parked-=1
-                elseif not hasLiveSceneParent(parent) then
-                    forgetArchivedRoot(instance)
-                    releaseSceneProxy(instance)
-                    parkedGeometry[instance]=nil;deepMetrics.parked-=1
-                    if instance.Parent==sceneVault then pcall(function()instance:Destroy()end) end
-                end
-            end
-            local archiveChecks=0
-            for root,parent in pairs(parkedGeometry) do
-                if not archiveAttempted[root] and isStaticArchiveContext(root,parent) then
-                    archiveChecks+=1
-                    if archiveStaticRoot(root,parent) or archiveChecks>=8 then break end
-                    -- Tối đa một root được nén hoặc8ứngviên bị loại/lượt5s.
-                end
-            end
-            for connection in pairs(suspendedCallbacks) do
-                if connection.Connected==false then
-                    suspendedCallbacks[connection]=nil;deepMetrics.suspended-=1
-                end
+        if not sceneCodec.available then return end
+        local checks,more=0,false
+        for root,parent in pairs(parkedGeometry)do
+            if not archiveAttempted[root]and isStaticArchiveContext(root,parent)then
+                if checks>=4 then more=true;break end
+                checks+=1
+                archiveStaticRoot(root,parent)
             end
         end
-        local lastFailure,nextReport,failures=nil,0,0
-        while controller.active and states.super do
-            local success,problem=pcall(deepStep)
-            if success then
-                failures=0;lastFailure=nil
-            else
-                failures+=1
+        if more then scheduleDeepReconcile(0.15)end
+    end
+    local pendingReconcile=false
+    scheduleDeepReconcile=function(delay)
+        if not deepStarted or not controller.active or not states.super then return end
+        if pendingReconcile then return end
+        pendingReconcile=true
+        deepJob=task.delay(delay or 0.15,function()
+            deepJob=nil;pendingReconcile=false
+            if not deepStarted or not controller.active or not states.super then return end
+            local success,problem=pcall(reconcile)
+            if not success then
                 local message=tostring(problem)
-                if message~=lastFailure or os.clock()>=nextReport then
-                    warn("[Super Optimize] Cleanup retry: "..message)
-                    lastFailure=message;nextReport=os.clock()+30
+                if deepMetrics.lastError~=message then
+                    deepMetrics.lastError=message;warn("[Super Optimize] Reconcile: "..message)
                 end
             end
-            -- Một nhánh game vừa unload không được làm chết cả vòng dọn.
-            -- Lỗi liên tục thì chậm lại, không tạo vòng exception/spam log.
-            task.wait(success and 5 or math.min(30,5*failures))
+        end)
+    end
+    local function debrisHost(host)
+        -- Native names hosts after parenting; inspect once after that construction turn.
+        task.defer(function()
+            if controller.active and states.super and host.Parent then
+                trackCosmeticHost(host);parkGeometry(host)
+            end
+        end)
+    end
+    local debris=workspace:FindFirstChild("__DEBRIS")
+    if debris then
+        connect(debris.ChildAdded,debrisHost)
+        for _,host in ipairs(debris:GetChildren())do debrisHost(host)end
+    end
+    connect(workspace.ChildAdded,function(root)
+        if root.Name=="__DEBRIS"then connect(root.ChildAdded,debrisHost)end
+        if root.Name:match("^Map%d*$")and nativeVariables then
+            applyProperties(nativeVariables,{PotatoMode=true})
         end
     end)
+    connect(sceneVault.ChildRemoved,function(instance)
+        if parkedGeometry[instance]then
+            forgetArchivedRoot(instance);releaseSceneProxy(instance)
+            parkedGeometry[instance]=nil;deepMetrics.parked-=1
+        end
+    end)
+    -- Unload events are batched into one reconciliation after the removal finishes.
+    connect(workspace.ChildRemoved,function(root)
+        if root.Name:match("^Map%d*$")then scheduleDeepReconcile()end
+    end)
+    connect(players.PlayerAdded,preparePlayer)
+    connect(players.PlayerRemoving,function(player)
+        local connection=playerConnections[player]
+        if not connection then return end
+        connection:Disconnect();playerConnections[player]=nil
+        local index=table.find(deepConnections,connection)
+        if index then table.remove(deepConnections,index)end
+    end)
+    for _,player in ipairs(players:GetPlayers())do preparePlayer(player)end
+    suspendCosmeticCallbacks()
+    -- One late-startup pass catches GUI callbacks registered while modules were loading.
+    local timer
+    timer=task.delay(3,function()
+        deepTimers[timer]=nil
+        if deepStarted and states.super then suspendCosmeticCallbacks()end
+    end)
+    deepTimers[timer]=true
+    scheduleDeepReconcile()
 end
 controller.deepMetrics=deepMetrics
 
@@ -2597,7 +2877,7 @@ local function processOne(instance)
     setLocalHidden(instance, shouldHide(instance))
     if states.super and isWorldEffect(instance) then
         local ok=readProperty(instance,"Enabled")
-        if ok and not isPortalParticle(instance) then watchedEffects[instance]=true end
+        if ok and not isPortalParticle(instance)then guardReactivatedEffect(instance)end
     end
     return false
 end
@@ -2673,6 +2953,8 @@ local function watchRoots()
         end)
     end
     connections[#connections+1]=workspace.DescendantRemoving:Connect(function(instance)
+        if states.super and scheduleDeepReconcile and (instance.Name=="PARTS" or instance.Name=="PARTS_LOD"
+            or instance.Name=="INTERACT" or isMapZone(instance))then scheduleDeepReconcile()end
         removeEffectGuard(instance)
         watchedEffects[instance]=nil
         if objectBoxes[instance] then removeObjectBox(instance) end
@@ -3090,7 +3372,47 @@ local hidden=setmetatable({},{__mode="k"})
 local uiConnections={}
 local uiAddedConnection
 local protectedGui
--- [RANK-CORE-UI] Chỉ ẩn UI gốc bằng StarterGui; không truy cập/xóa CoreGui.
+-- [RANK-CORE-UI] Destructive only while Super is enabled; rejoin rebuilds Roblox UI.
+local coreCleanupJob,coreAddedConnection
+local coreAttempted=setmetatable({}, {__mode="k"})
+local coreCleanupMetrics={destroyed=0,failed=0}
+local function stopCoreCleanup()
+    if coreAddedConnection then coreAddedConnection:Disconnect();coreAddedConnection=nil end
+    if coreCleanupJob then pcall(task.cancel,coreCleanupJob);coreCleanupJob=nil end
+end
+local function destroyCoreUI()
+    stopCoreCleanup()
+    local ok,core=pcall(game.GetService,game,"CoreGui")
+    if not ok or not core then return end
+    local queue,pending={},false
+    local function enqueue(root)
+        if coreAttempted[root]then return end
+        coreAttempted[root]=true
+        queue[#queue+1]=root
+        if pending then return end
+        pending=true
+        coreCleanupJob=task.defer(function()
+            while #queue>0 do
+                local root=table.remove(queue)
+                local ok,removed=pcall(function()if root.Parent==core then root:Destroy();return true end end)
+                if ok and removed then coreCleanupMetrics.destroyed+=1
+                elseif not ok then coreCleanupMetrics.failed+=1 end
+                -- Yield between whole roots, never loop over every descendant.
+                if #queue>0 then task.wait()end
+            end
+            pending=false;coreCleanupJob=nil
+        end)
+    end
+    local hooked,connection=pcall(function()return core.ChildAdded:Connect(enqueue)end)
+    if hooked then coreAddedConnection=connection end
+    local listed,children=pcall(function()return core:GetChildren()end)
+    if listed then for _,root in ipairs(children)do enqueue(root)end end
+end
+function api.ReadOptimizeDiagnostics()
+ local controller=getgenv().DuyDuyRankOptimize
+ return {core=table.clone(coreCleanupMetrics),runtime=sceneAccess and sceneAccess.Metrics(),
+  scene=controller and controller.deepMetrics and table.clone(controller.deepMetrics)}
+end
 local coreStates={}
 local topbarState
 local function restoreCoreUI(reveal)
@@ -3117,6 +3439,7 @@ local function suppressCoreUI()
  end
 end
 local function restoreGameUI()
+ stopCoreCleanup()
  restoreCoreUI()
  if uiAddedConnection then uiAddedConnection:Disconnect();uiAddedConnection=nil end
  for _,record in pairs(uiConnections) do record.enabled:Disconnect();record.destroying:Disconnect() end
@@ -3128,6 +3451,7 @@ local function suppressGameUI(on)
  restoreGameUI()
  if not on then return end
  suppressCoreUI()
+ destroyCoreUI()
  local pg=game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
  local function hide(gui)
   if gui==protectedGui or not gui:IsA("ScreenGui") or hidden[gui]~=nil then return end
@@ -3156,10 +3480,14 @@ function api.Stop()
  end
  local opt=getgenv().DuyDuyRankOptimize
  if loaded.optimize and opt and opt.stop then pcall(opt.stop) end
+ if sceneAccess then sceneAccess.Stop();sceneAccess=nil end
 end
 function api.Configure(config,gui)
  config=config or {}
  protectedGui=gui
+ if sceneAccess then sceneAccess.Stop()end
+ sceneAccess=moduleFactories.sceneAccess()
+ all.RankSceneAccess=sceneAccess
  for _,name in ipairs({"farm","automatic","mail","webhook","optimize"}) do
   loaded[name]=moduleFactories[name]()
   for flag,feature in pairs(loaded[name]) do all[flag]=feature end
@@ -3190,7 +3518,11 @@ function api.Configure(config,gui)
  local super=all.OptimizeSuper
  super.restoreCoreUI=function()restoreCoreUI(true)end
  local original=super.duy
- super.duy=function(on,shared) original(on,shared);suppressGameUI(on) end
+ super.duy=function(on,shared)
+  sceneAccess.SetEnabled(on)
+  original(on,shared)
+  suppressGameUI(on)
+ end
  if config.mode=="normal" then
   for id,feature in pairs(all) do
    if type(id)=="string" and id:match("^Optimize") and type(feature)=="table" and type(feature.duy)=="function" then
