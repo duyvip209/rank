@@ -6,7 +6,7 @@
 -- UI-00 Khởi chạy | UI-01 Registry | UI-02 Đọc/ghi config | UI-03 Tải rank
 -- UI-04 Runtime/auto-save/cleanup | UI-05 Mẫu native | UI-06 Hàm style
 -- UI-07 Khung/resize | UI-08 Logo | UI-09 Cuộn chung | UI-10 Thông tin
--- UI-11 Inventory | UI-12 Bố cục chức năng | UI-13 Hàm tạo nút
+-- UI-11 Inventory đã bỏ | UI-12 Bố cục chức năng | UI-13 Hàm tạo nút
 -- UI-14 Áp config lúc mở | UI-15 KHAI BÁO NÚT | UI-16 Khởi tạo có cleanup
 -- UI-STATS-INFO1/INFO2/PETS: render ba vùng; UI-STATS-WORKER: cập nhật/dọn.
 -- Tìm lỗi: không lưu -> UI-02/UI-04; sai bố cục -> UI-06..UI-12;
@@ -684,24 +684,7 @@ for index=1,2 do
     end
 end
 
--- Vùng kiểm tra kho; chưa đọc hoặc sửa inventory.
--- [UI-11] INVENTORY — sprite native, số lượng góc phải, tên đầy đủ xuống dòng.
-local inventory = group(scroll,"Inventory",0,266,688,0)
-inventory.AutomaticSize=Enum.AutomaticSize.Y
-header(inventory,"CHECK INVENTORY",688)
-local hint = text(inventory,"Wait...",20,42,648,28,true)
-hint.TextScaled=false
-hint.TextSize=17
-hint.TextXAlignment = Enum.TextXAlignment.Center
-hint.TextColor3 = Color3.fromRGB(135,137,144)
-local petList=group(inventory,"Pets",0,38,688,0)
-petList.AutomaticSize=Enum.AutomaticSize.Y
-local petGrid=Instance.new("UIGridLayout")
-petGrid.CellSize=UDim2.new(0.25,-12,0,122)
-petGrid.CellPadding=UDim2.fromOffset(16,12)
-petGrid.FillDirectionMaxCells=4
-petGrid.SortOrder=Enum.SortOrder.LayoutOrder
-petGrid.Parent=petList
+-- [UI-11] Inventory stats removed: no pet grid or inventory scan.
 
 -- Vùng chức năng; logic thực tế nằm trong rank2.lua (GitHub: rank.lua).
 -- [UI-12] FUNCTIONS LAYOUT — grid và tự tăng chiều dài nội dung
@@ -722,22 +705,13 @@ grid.FillDirectionMaxCells = 2
 grid.SortOrder = Enum.SortOrder.LayoutOrder
 grid.Parent = list
 local function repositionFunctions()
-    local logicalHeight=inventory.AbsoluteSize.Y/math.max(0.1,scale.Scale)
-    local y=inventory.Position.Y.Offset+logicalHeight+16
-    if math.abs(functions.Position.Y.Offset-y)>0.5 then
-        functions.Position=UDim2.fromOffset(0,y)
-    end
-end
-connections[#connections+1]=inventory:GetPropertyChangedSignal("AbsoluteSize"):Connect(repositionFunctions)
-connections[#connections+1]=inventory:GetPropertyChangedSignal("Position"):Connect(repositionFunctions)
-local function repositionInventory()
     local height=math.max(informationBoxes[1].AbsoluteSize.Y,informationBoxes[2].AbsoluteSize.Y)
         /math.max(0.1,scale.Scale)
     local y=height+16
-    if math.abs(inventory.Position.Y.Offset-y)>0.5 then inventory.Position=UDim2.fromOffset(0,y) end
+    if math.abs(functions.Position.Y.Offset-y)>0.5 then functions.Position=UDim2.fromOffset(0,y)end
 end
-for _,box in ipairs(informationBoxes) do
-    connections[#connections+1]=box:GetPropertyChangedSignal("AbsoluteSize"):Connect(repositionInventory)
+for _,box in ipairs(informationBoxes)do
+    connections[#connections+1]=box:GetPropertyChangedSignal("AbsoluteSize"):Connect(repositionFunctions)
 end
 
 -- ============================================================================
@@ -769,6 +743,12 @@ end
 -- [UI-STATS-INFO1] — trái: thông tin chung; phải: rank.
 local function renderInfo1(data)
     local rows=informationLabels[1]
+    if data.completed then
+        for index,row in ipairs(rows)do
+            setText(row,index==1 and ("Final zone: "..tostring(data.maxZone))or index==2 and "Info 1 paused"or "")
+        end
+        return
+    end
     setText(rows[1],"Diamonds: "..formatNumber(data.diamonds)..growthText(data.diamondRate))
     setText(rows[2],"Zone: "..tostring(data.zone or "X").." | Unlocked: "..tostring(data.maxZone or "X"))
     setText(rows[3],"World: "..tostring(data.world or "X"))
@@ -809,88 +789,7 @@ local function renderRankInfo(data)
         or (data.enabled and "Priority: Waiting for a suitable quest" or "Priority: Auto Rank off"))
 end
 -- [UI-STATS-PETS] — thẻ theo key, chỉ sửa/chèn/xóa phần đã đổi.
-local cards={}
-local previousSignature
-local textService=game:GetService("TextService")
-local function renderInventory(data)
-    if data.signature==previousSignature then return end
-    local present={}
-    local maxNameHeight=38
-    -- Không dồn cả kho vào một frame, kể cả danh sách dưới32thẻ.
-    -- Mỗi lô tối đa3thẻ hoặc khoảng1.5ms; một thẻ đơn lẻ không thể ngắt giữa chừng.
-    local batchStarted,batchCount=os.clock(),0
-    local function yieldBatch()
-        if batchCount>=3 or os.clock()-batchStarted>=0.0015 then
-            task.wait()
-            batchStarted,batchCount=os.clock(),0
-        end
-        return controller.stopped
-    end
-    for index,row in ipairs(data.rows) do
-        if yieldBatch() then return end
-        present[row.key]=true
-        local card=cards[row.key]
-        if not card then
-            local box=group(petList,"Pet",0,0,160,122)
-            local image=Instance.new("ImageLabel")
-            image.Name="Icon"
-            image.BackgroundTransparency=1
-            image.AnchorPoint=Vector2.new(0.5,0)
-            image.Position=UDim2.new(0.5,0,0,3)
-            image.Size=UDim2.fromOffset(68,68)
-            image.ScaleType=Enum.ScaleType.Fit
-            image.Parent=box
-            local title=text(box,"",6,76,148,38,true)
-            title.Name="FullName"
-            title.Size=UDim2.new(1,-12,0,38)
-            title.TextScaled=false
-            title.TextSize=16
-            title.TextWrapped=true
-            title.TextXAlignment=Enum.TextXAlignment.Center
-            title.TextYAlignment=Enum.TextYAlignment.Top
-            local amount=text(box,"",0,2,76,22,true)
-            amount.Name="Quantity"
-            amount.AnchorPoint=Vector2.new(1,0)
-            amount.Position=UDim2.new(1,-3,0,2)
-            amount.TextScaled=false
-            amount.TextSize=15
-            amount.TextXAlignment=Enum.TextXAlignment.Right
-            amount.ZIndex=8
-            card={box=box,image=image,title=title,amount=amount,nameHeight=38}
-            cards[row.key]=card
-        end
-        if card.box.LayoutOrder~=index then card.box.LayoutOrder=index end
-        if card.image.Image~=row.icon then card.image.Image=row.icon end
-        if card.title.Text~=row.name then
-            card.title.Text=row.name
-            local bounds=textService:GetTextSize(row.name,16,card.title.Font,Vector2.new(148,10000))
-            card.nameHeight=math.max(38,math.ceil(bounds.Y)+6)
-            card.title.Size=UDim2.new(1,-12,0,card.nameHeight)
-        end
-        maxNameHeight=math.max(maxNameHeight,card.nameHeight)
-        setText(card.amount,"×"..string.format("%.0f",row.amount))
-        batchCount+=1
-    end
-    for key,card in pairs(cards) do
-        if not present[key] then
-            if yieldBatch() then return end
-            card.box:Destroy();cards[key]=nil
-            batchCount+=1
-        end
-    end
-    petGrid.CellSize=UDim2.new(0.25,-12,0,84+maxNameHeight)
-    hint.Visible=#data.rows==0
-    hint.Text="No matching pets"
-    previousSignature=data.signature
-end
 -- [UI-STATS-WORKER] — một worker hiển thị, hủy qua lifecycle UI khi đóng/reload.
-local function inventoryInView()
-    local top=scroll.AbsolutePosition.Y
-    local height=scroll.AbsoluteWindowSize.Y
-    local inventoryTop=inventory.AbsolutePosition.Y
-    return height>0 and inventoryTop<top+height
-        and inventoryTop+inventory.AbsoluteSize.Y>top
-end
 local function startStatistics()
     if statsJob then return end
     local statistics=features.Statistics
@@ -907,18 +806,17 @@ local function startStatistics()
         else lastErrors[key]=nil end
     end
     statsJob=task.defer(function()
-        local nextInventory=0
+        local info1Paused=false
         while not controller.stopped do
             local optimize=getgenv().DuyDuyRankOptimize
             local lean=optimize and optimize.active and optimize.states and optimize.states.super
             local panelVisible=gui.Enabled and panel.Visible
             if panelVisible then
                 update("Rank",rankFeatures.RankStatistics.Read,renderRankInfo)
-                update("Info1",statistics.ReadInfo1,renderInfo1)
-                -- Dựng danh sách lần đầu để bố cục ổn định, sau đó chỉ làm mới khi nhìn thấy kho.
-                if os.clock()>=nextInventory and (not lean or previousSignature==nil or inventoryInView()) then
-                    update("Inventory",statistics.ReadInventory,renderInventory)
-                    nextInventory=os.clock()+(lean and 5 or 1)
+                local atLast=type(statistics.IsAtLastArea)=="function"and statistics.IsAtLastArea()
+                if not atLast or not info1Paused then
+                    update("Info1",statistics.ReadInfo1,renderInfo1)
+                    info1Paused=atLast
                 end
             end
             task.wait(panelVisible and (lean and 2 or 1) or 2)
