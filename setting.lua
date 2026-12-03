@@ -2895,18 +2895,35 @@ local function suppressCoreUI()
   topbarState=value
   pcall(function()starter:SetCore("TopbarEnabled",false)end)
  end
- local core=game:GetService("CoreGui")
+ local gotCore,core=pcall(function()return game:GetService("CoreGui")end)
+ if not gotCore or typeof(core)~="Instance" then
+  gotCore,core=pcall(function()return game:FindFirstChildOfClass("CoreGui")end)
+ end
+ if not gotCore or typeof(core)~="Instance" then
+  warn("[Super Optimize] Executor không cung cấp CoreGui; bỏ qua xóa CoreGui, tiếp tục rank.")
+  return
+ end
  coreCleanupGeneration+=1
  local generation=coreCleanupGeneration
+ local setupOK,setupError=pcall(function()
  coreAddedConnection=core.DescendantAdded:Connect(function(object)
   if protectedGui and (object==protectedGui or object:IsDescendantOf(protectedGui)) then return end
   task.defer(function()
-   if generation~=coreCleanupGeneration or not object:IsDescendantOf(core) then return end
-   local parent=object.Parent
-   if parent==core or (protectedGui and protectedGui:IsDescendantOf(parent)) then clearCoreObject(object) end
+   if generation~=coreCleanupGeneration then return end
+   pcall(function()
+    if not object:IsDescendantOf(core) then return end
+    local parent=object.Parent
+    if parent==core or (protectedGui and parent and protectedGui:IsDescendantOf(parent)) then clearCoreObject(object) end
+   end)
   end)
  end)
  for _,object in ipairs(core:GetChildren()) do clearCoreObject(object) end
+ end)
+ if not setupOK then
+  coreCleanupGeneration+=1
+  if coreAddedConnection then coreAddedConnection:Disconnect();coreAddedConnection=nil end
+  warn("[Super Optimize] CoreGui không truy cập được; tiếp tục rank: "..tostring(setupError))
+ end
 end
 local function restoreGameUI()
  restoreCoreUI()
