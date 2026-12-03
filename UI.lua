@@ -648,7 +648,7 @@ scroll.Parent = panel
 -- [UI-10] INFORMATION — chỉ dựng nhãn; dữ liệu/tính toán nằm ở ST-INFO1/2.
 local informationLabels={}
 local informationBoxes={}
-local rowCounts={9,10}
+local rowCounts={9,11}
 for index=1,2 do
     local box = group(scroll,"Information"..index,(index-1)*352,0,336,0)
     box.AutomaticSize=Enum.AutomaticSize.Y
@@ -794,6 +794,13 @@ local function startStatistics()
     if statsJob then return end
     local statistics=features.Statistics
     local lastErrors={}
+    local frames,frameSeconds=0,0
+    -- Count frames only; no data reads or UI writes inside RenderStepped.
+    connections[#connections+1]=game:GetService("RunService").RenderStepped:Connect(function(dt)
+        if not controller.stopped and gui.Enabled and panel.Visible then
+            frames+=1;frameSeconds+=dt
+        else frames,frameSeconds=0,0 end
+    end)
     local function update(key,reader,render)
         local ok,value=pcall(reader)
         if ok and value and not controller.stopped then ok,value=pcall(render,value) end
@@ -807,19 +814,27 @@ local function startStatistics()
     end
     statsJob=task.defer(function()
         local info1Paused=false
+        local section=1
         while not controller.stopped do
-            local optimize=getgenv().DuyDuyRankOptimize
-            local lean=optimize and optimize.active and optimize.states and optimize.states.super
             local panelVisible=gui.Enabled and panel.Visible
             if panelVisible then
-                update("Rank",rankFeatures.RankStatistics.Read,renderRankInfo)
-                local atLast=type(statistics.IsAtLastArea)=="function"and statistics.IsAtLastArea()
-                if not atLast or not info1Paused then
-                    update("Info1",statistics.ReadInfo1,renderInfo1)
-                    info1Paused=atLast
+                -- One section per turn: rank -> Info1 -> FPS; never refresh them together.
+                if section==1 then
+                    update("Rank",rankFeatures.RankStatistics.Read,renderRankInfo)
+                elseif section==2 then
+                    local atLast=type(statistics.IsAtLastArea)=="function"and statistics.IsAtLastArea()
+                    if not atLast or not info1Paused then
+                        update("Info1",statistics.ReadInfo1,renderInfo1)
+                        info1Paused=atLast
+                    end
+                else
+                    local fps=frameSeconds>0 and frames/frameSeconds or nil
+                    setText(informationLabels[2][11],fps and ("FPS: "..math.floor(fps+0.5))or "FPS: Wait...")
+                    frames,frameSeconds=0,0
                 end
+                section=section%3+1
             end
-            task.wait(panelVisible and (lean and 2 or 1) or 2)
+            task.wait(panelVisible and 1.5 or 2)
         end
     end)
 end
