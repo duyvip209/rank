@@ -1,9 +1,9 @@
 -- DUY_DUY_RANK_V1
--- Repo duyvip209/rank: local rank2.lua -> GitHub rank.lua.
+-- Repo duyvip453/rank: local rank2.lua -> GitHub rank.lua.
 -- RK-* là nhiệm vụ/progression; ST-* là thống kê chung, không tải event.lua.
 -- Logic nhiệm vụ độc lập, không dựng GUI.
 -- Dùng mốc của UI hoặc thời điểm tải rank khi chạy riêng.
-local startedAt = ...
+local startedAt, areaData = ...
 local scriptStartedAt = type(startedAt) == "number" and startedAt or os.clock()
 local features = {}
 
@@ -51,9 +51,18 @@ local questCmds = require(lib.Client.QuestCmds)
 local balancing = require(lib.Balancing)
 local worlds = require(lib.Util.WorldsUtil)
 local targetArea = 279
-local waitPosition = Vector3.new(-15044.994140625, 16.23734474182129, 2202.712646484375)
-local hollowPosition = Vector3.new(-15044.8525390625, 16.23734474182129, 2145.985595703125)
-local veilrootPosition = Vector3.new(-14887.7763671875, 17.05313491821289, 2226.709228515625)
+-- [RK-AREA-DATA] UI injects the standalone data table once.
+assert(type(areaData)=="table","Load rank through the current UI.lua with area_data.lua")
+local function storedPosition(n,hatch)
+    local row=assert(areaData[n],"Missing surveyed zone "..n)
+    local point=row.coords[hatch and 2 or 1]or row.coords[1]
+    return Vector3.new(point[1],point[2],point[3])
+end
+local waitPosition = storedPosition(279,false)
+local hollowPosition = storedPosition(279,true)
+local veilrootPosition = storedPosition(278,true)
+local hollowEgg = assert(areaData[279].eggId,"Missing egg at zone279")
+local veilrootEgg = assert(areaData[278].eggId,"Missing egg at zone278")
 -- Ánh xạ số sao của quest sang độ khó.
 local questTiers = { "Easy", "Medium", "Hard", "Extreme" }
 local questActions = {}
@@ -141,6 +150,7 @@ end
 
 -- Đưa nhân vật tới điểm cần đứng để làm quest.
 local function goToPosition(position)
+    if require(lib.Variables).IsUsingCannon then return false end
     local character = player.Character
     if not character or not character:FindFirstChild("HumanoidRootPart") then return false end
     if (character:GetPivot().Position - position).Magnitude > 4 then
@@ -209,7 +219,7 @@ local function runQuest(quest, action)
     local repeatSummon = quest.kind == "coinJar" or quest.kind == "comet"
         or quest.kind == "pinata" or quest.kind == "luckyBlock"
     local fastRepeat = repeatSummon or quest.kind == "eggs" or quest.kind == "legendary"
-    local actionInterval = fastRepeat and 0 or (quest.interval or 3)
+    local actionInterval = repeatSummon and 0.5 or (fastRepeat and 0 or (quest.interval or 3))
     local nextAttempt = 0
     local sentAtProgress
     local lastMessage
@@ -228,6 +238,13 @@ local function runQuest(quest, action)
                 if not ok then
                     message = tostring(waitForProgress)
                     waitForProgress = true
+                end
+                if repeatSummon and message then
+                    local reason=tostring(message):lower()
+                    -- Vật thể hiện có phải được đánh xong trước khi triệu hồi tiếp.
+                    -- Không gọi Invoke mỗi frame trong lúc server đã từ chối.
+                    local delay=reason:find("already something in this area",1,true) and 2 or (ok and 1 or 3)
+                    retryDelay=math.max(tonumber(retryDelay) or 0,delay)
                 end
                 if repeatCollect and message then
                     local reason = tostring(message):lower()
@@ -251,7 +268,7 @@ local function runQuest(quest, action)
                 end
             end
         end
-        task.wait(fastRepeat and 0 or 0.25)
+        task.wait(repeatSummon and 0.25 or (fastRepeat and 0 or 0.25))
     end
 end
 
@@ -605,6 +622,7 @@ end
 
 -- Mở trứng ở đúng điểm. Legendary có thể cần nhiều lượt trước khi tăng tiến độ.
 local function hatch(eggId, position, fastHatch)
+    if require(lib.Variables).IsUsingCannon then return false, nil, 0.25 end
     local atEgg = goToPosition(position)
     -- Quest hatch gửi lệnh ngay cả khi client vừa teleport hoặc còn ở xa trứng.
     if not atEgg and not fastHatch then return false, nil, 0.25 end
@@ -618,12 +636,12 @@ end
 
 -- Mở Hollow Egg để làm quest Hatch Eggs.
 function questActions.eggs()
-    return hatch("Hollow Egg", hollowPosition, true)
+    return hatch(hollowEgg, hollowPosition, true)
 end
 
 -- Mở Veilroot Egg để tìm pet Legendary cho quest.
 function questActions.legendary()
-    return hatch("Veilroot Egg", veilrootPosition, true)
+    return hatch(veilrootEgg, veilrootPosition, true)
 end
 
 -- Đổi Wisp Griffin theo tỷ lệ 10:1. Mỗi lần gọi máy dùng UID của một stack.
@@ -643,7 +661,7 @@ end
 function questActions.makeGolden(quest)
     local remaining = quest.target - quest.current
     local uid, batch, capacity = petStock(0)
-    if capacity < remaining then return hatch("Hollow Egg", hollowPosition) end
+    if capacity < remaining then return hatch(hollowEgg, hollowPosition) end
     return invokeMachine("GoldMachine_Activate", uid, math.min(batch, remaining))
 end
 
@@ -658,7 +676,7 @@ function questActions.makeRainbow(quest)
 
     local normalUid, normalBatch, goldenCapacity = petStock(0)
     local goldenNeeded = quest.goldenToMake or remaining * 10
-    if goldenCapacity < goldenNeeded then return hatch("Hollow Egg", hollowPosition) end
+    if goldenCapacity < goldenNeeded then return hatch(hollowEgg, hollowPosition) end
 
     local count = math.min(normalBatch, goldenNeeded)
     local success, reason = net.Invoke("GoldMachine_Activate", normalUid, count)
@@ -938,7 +956,9 @@ function features.RankMastery99.setSelection(value)
  masteryChoice=value
  if enabledRank or autoRebirth then ensureProgression() end
 end
-features.AutoRank={duy=function(on,shared)
+features.AutoRank={managesBackground=true,duy=function(on,shared)
+ local background=shared or sharedQuestFeatures
+ if background and background.RankBackground then background.RankBackground.duy(on==true,background) end
  enabledRank=false
  if modeJob then pcall(task.cancel,modeJob);modeJob=nil end
  haltQuest()
