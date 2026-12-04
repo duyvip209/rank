@@ -1,10 +1,11 @@
 -- DUY_DUY_SETTINGS_V1
 -- Repo duyvip453/rank: local setting2.lua -> GitHub setting.lua.
--- FARM / AUTOMATIC / MAIL / WEBHOOK / OPTIMIZE: logic nền đóng gói độc lập.
+-- Mục lục: CFG-ID | SCENE-ACCESS | FARM | AUTOMATIC | MAIL | WEBHOOK | OPT | LIFE.
 -- Defaults / SetRankMode / Configure / Stop đặt cuối; anti-AFK luôn bật khi Configure.
--- Chức năng nền độc lập; không tải mã từ tài khoản khác.
+-- Mỗi factory tự quản worker/cache; Configure nối các tính năng ở cuối file.
 local areaData = ... -- Pure data supplied once by UI.lua / area_data.lua.
 assert(type(areaData)=="table","Load settings with area_data.lua")
+-- [CFG-ID] Đọc ID/tên/tier từ launcher.
 local resolveItemList=(function()
 -- Chuẩn hóa danh sách launcher theo ID/tên trong Directory; không chạy worker.
 local roman = {I=1, II=2, III=3, IV=4, V=5, VI=6, VII=7, VIII=8, IX=9, X=10, XI=11, XII=12}
@@ -320,8 +321,9 @@ local zones = require(client.ZoneCmds)
 local orb = require(client.OrbCmds.Orb)
 local orbDist = orb.CollectDistance
 local jobs = {}
+local workerMetrics = {}
 
--- Quản lý một vòng lặp farm theo khóa tính năng.
+-- [FARM-WORKERS] Một task/khóa; diagnostics đo thời gian gồm cả chờ Network, không phải CPU riêng.
 local function run(key, on, delay, step)
     if jobs[key] then
         task.cancel(jobs[key])
@@ -335,7 +337,14 @@ local function run(key, on, delay, step)
                     task.wait(delay)
                     continue
                 end
+                local started=os.clock()
                 local ok, more = pcall(step)
+                local elapsed=os.clock()-started
+                local metric=workerMetrics[key]
+                if not metric then metric={calls=0,seconds=0,maxSeconds=0,failures=0};workerMetrics[key]=metric end
+                metric.calls+=1;metric.seconds+=elapsed
+                metric.maxSeconds=math.max(metric.maxSeconds,elapsed)
+                if not ok then metric.failures+=1 end
                 if ok and more == false then break end
                 if ok then
                     failures=0;lastError=nil
@@ -367,19 +376,19 @@ features.FarmInfinityPetSpeed = {
     end,
 }
 
--- Fast Farm dùng đội pet mạnh nhất theo Equip Best.
+-- [FARM-TARGETS] Cache theo zone; giữ đích sống, chỉ phân lại pet rảnh.
 local petCmds = require(client.PetCmds)
 local breakableFrontend = require(client.BreakableFrontend)
 local zoneParentType = require(client.Parent.Types.Breakables).ParentType.Zone
 local fastFarmState
-local targetPool:any={models={},list={},indices={},pending={},connections={},nextScan=0}
+local targetPool:any={models={},list={},indices={},pending={},connections={},records={},nextScan=0}
 local farmMetrics={scans=0,bulkSends=0,taps=0}
 local function resetTargetPool()
     for _,connection in ipairs(targetPool.connections) do connection:Disconnect() end
-    targetPool={models={},list={},indices={},pending={},connections={},nextScan=0}
+    targetPool={models={},list={},indices={},pending={},connections={},records={},nextScan=0}
 end
 local function removeTarget(model)
-    targetPool.models[model]=nil;targetPool.pending[model]=nil
+    targetPool.models[model]=nil;targetPool.pending[model]=nil;targetPool.records[model]=nil
     local index=targetPool.indices[model]
     if not index then return end
     local last=table.remove(targetPool.list)
@@ -413,8 +422,8 @@ local function refreshTargetPool(zone)
         targetPool.connections={folder.ChildAdded:Connect(includeTarget),folder.ChildRemoved:Connect(removeTarget)}
     end
     if os.clock()>=targetPool.nextScan then
-        targetPool.nextScan=os.clock()+2;farmMetrics.scans+=1
-        table.clear(targetPool.models);table.clear(targetPool.list);table.clear(targetPool.indices);table.clear(targetPool.pending)
+        targetPool.nextScan=os.clock()+15;farmMetrics.scans+=1
+        table.clear(targetPool.models);table.clear(targetPool.list);table.clear(targetPool.indices);table.clear(targetPool.pending);table.clear(targetPool.records)
         for _,model in ipairs(folder:GetChildren()) do includeTarget(model) end
     end
     for model in pairs(targetPool.pending) do
@@ -437,14 +446,18 @@ local function readTarget(model,folder,zone)
     return uid,data
 end
 -- Xếp breaker trong vòng farm hiện tại theo chest và lượng máu.
-local function fastFarmTargets(zone,skipSort)
-    local targets={}
+local function fastFarmTargets(zone,skipSort,buffer)
+    local targets=buffer or {}
+    table.clear(targets)
     local folder=refreshTargetPool(zone)
     if not folder then return targets end
     for model in pairs(targetPool.models) do
         local uid,data=readTarget(model,folder,zone)
         if not uid then continue end
-        table.insert(targets, { uid = uid, health = data.health, chest = data.class == "Chest" })
+        local entry=targetPool.records[model]
+        if not entry then entry={};targetPool.records[model]=entry end
+        entry.uid,entry.health,entry.chest=uid,data.health,data.class=="Chest"
+        targets[#targets+1]=entry
     end
     if not skipSort then table.sort(targets, function(a, b)
         if a.chest ~= b.chest then return a.chest end
@@ -485,6 +498,7 @@ local function fastFarmStep(state)
     local pets = playerPet.GetByPlayer(player) or {}
     if zone ~= state.zone then
         clearFastFarmTargets(pets, state.assigned)
+        for _,buffer in ipairs({state.spareAssigned,state.lastSent,state.eligible,state.counts,state.idle,state.targets})do table.clear(buffer)end
         state.zone = zone
     end
     if not zone then
@@ -498,13 +512,14 @@ local function fastFarmStep(state)
         state.nextEquip = now + 15
     end
 
-    local targets = fastFarmTargets(zone)
+    local targets = fastFarmTargets(zone,true,state.targets)
     if #targets == 0 then
         clearFastFarmTargets(pets, state.assigned)
         return
     end
 
-    local assigned, eligible, counts, idle = {}, {}, {}, {}
+    local assigned, eligible, counts, idle = state.spareAssigned,state.eligible,state.counts,state.idle
+    table.clear(assigned);table.clear(eligible);table.clear(counts);table.clear(idle)
     for _, target in ipairs(targets) do eligible[target.uid] = true end
     for _, pet in pairs(pets) do
         local id = pet.euid
@@ -517,6 +532,12 @@ local function fastFarmStep(state)
             table.insert(idle, id)
         end
     end
+    -- Chỉ sắp khi pet cần đích mới; giữ nguyên các đích còn sống.
+    if #idle>0 then table.sort(targets,function(a,b)
+        if a.chest~=b.chest then return a.chest end
+        if a.health~=b.health then return a.health<b.health end
+        return tostring(a.uid)<tostring(b.uid)
+    end) end
     for _, id in ipairs(idle) do
         local best = targets[1].uid
         for _, target in ipairs(targets) do
@@ -544,12 +565,13 @@ local function fastFarmStep(state)
         if uid and (pet:GetTargetType()~="Breakable" or pet:GetTargetValue()~=uid) then mismatch=true;break end
     end
     if (changed or mismatch) and now >= state.nextSend then
-        net.Fire("Breakables_JoinPetBulk", assigned)
-        state.lastSent=table.clone(assigned)
+        local payload=table.clone(assigned) -- Không tái dùng payload đã giao Network.
+        net.Fire("Breakables_JoinPetBulk", payload)
+        state.lastSent=payload
         farmMetrics.bulkSends+=1
-        state.nextSend = now + 0.25
+        state.nextSend = now + 0.35
     end
-    state.assigned = assigned
+    state.spareAssigned,state.assigned = state.assigned,assigned
     if not jobs.tap then
         net.UnreliableFire("Breakables_PlayerDealDamage", targets[1].uid)
         farmMetrics.taps+=1
@@ -561,9 +583,9 @@ features.FarmFastFarm = {
     duy = function(on)
         if on then
             if fastFarmState then return end
-            local state = { assigned = {}, lastSent={}, nextEquip = 0, nextSend = 0 }
+            local state = {assigned={},spareAssigned={},lastSent={},eligible={},counts={},idle={},targets={},nextEquip=0,nextSend=0}
             fastFarmState = state
-            run("fastFarm", true, 0.2, function() fastFarmStep(state) end)
+            run("fastFarm", true, 0.3, function() fastFarmStep(state) end)
         elseif fastFarmState then
             run("fastFarm", false)
             local state = fastFarmState
@@ -591,7 +613,12 @@ features.FarmAutoTap = {
         if not on and not jobs.fastFarm then resetTargetPool() end
     end,
 }
-features.FarmFastFarm.metrics=function()return table.clone(farmMetrics)end
+features.FarmFastFarm.metrics=function()
+    local result=table.clone(farmMetrics)
+    result.workers={}
+    for key,metric in pairs(workerMetrics)do result.workers[key]=table.clone(metric)end
+    return result
+end
 
 
 -- Thử mua area kế tiếp mỗi 5 giây.
@@ -988,14 +1015,12 @@ local function updSlot(key, on, remote)
     end)
 end
 
--- Gọi máy mua thêm slot trang bị pet.
 features.FarmAutoPetSlot = {
     duy = function(on)
         updSlot("petSlot", on, "EquipSlotsMachine_RequestPurchase")
     end,
 }
 
--- Gọi máy mua thêm slot mở trứng.
 features.FarmAutoEggSlot = {
     duy = function(on)
         updSlot("eggSlot", on, "EggHatchSlotsMachine_RequestPurchase")
@@ -1010,7 +1035,6 @@ end
 moduleFactories.automatic=function()
 local features = {}
 
--- Phần dùng chung
 local lib = game:GetService("ReplicatedStorage").Library
 local net = require(lib.Client.Network)
 local save = require(lib.Client.Save)
@@ -1092,7 +1116,6 @@ local function openSelectedGifts()
 end
 -- [FIXED-GIFTS] END
 
--- Xuất tính năng tự mở quà cho tab Automatic.
 features.AutoOpenGifts = {
     configureCatalog = function(values, resolve)
         local entries, labels, byName = resolve(dir, "Misc", values)
@@ -1118,7 +1141,7 @@ features.AutoOpenGifts = {
     end,
 }
 
--- Automatic / Enchant: thứ tự Add là thứ tự equip, tên trùng là nhiều quyển.
+-- [AUTO-ENCHANT] Giữ thứ tự và số bản sao; lắp xong nghỉ trước khi quét lại.
 local enchantItems = require(lib.Items.EnchantItem)
 local enchantCmds = require(lib.Client.EnchantCmds)
 -- Giữ danh sách sách theo thứ tự Add.
@@ -1176,7 +1199,6 @@ local function enchantPlan(items, slots, rejected)
     return plan
 end
 
--- Xuất tính năng trang bị theo danh sách Add Enchant.
 features.AutoEquipEnchant = {
     configureCatalog = function(values, resolve)
         local _, labels, byName = resolve(dir, "Enchant", values)
@@ -1208,6 +1230,7 @@ features.AutoEquipEnchant = {
         local rank
         local lastError
         local cachedCandidates,nextCandidates,candidateRevision=nil,0,nil
+        local nextReview=0
 
         -- Đồng bộ bộ enchant đang đeo với danh sách yêu cầu.
         local function step()
@@ -1225,23 +1248,29 @@ features.AutoEquipEnchant = {
             end
             if revision ~= enchantRevision then
                 revision = enchantRevision
+                nextReview=0;nextCandidates=0
                 rebuild = true
                 table.clear(rejected)
             end
             if rank ~= data.Rank then
                 rank = data.Rank
+                nextReview=0
                 table.clear(rejected)
                 nextCandidates=0
             end
             -- Clear button reset danh sách yêu cầu; danh sách rỗng thì dừng equip.
-            if #enchantWanted == 0 then return end
+            if #enchantWanted == 0 then return 5 end
+            if os.clock()<nextReview then return 5 end
             local slots = enchantSlots(data)
             if not cachedCandidates or os.clock()>=nextCandidates or candidateRevision~=enchantRevision then
                 cachedCandidates=enchantCandidates()
                 nextCandidates=os.clock()+3;candidateRevision=enchantRevision
             end
             local plan = enchantPlan(cachedCandidates, slots, rejected)
-            if #plan == 0 then return end
+            if #plan == 0 then
+                nextReview=os.clock()+30;cachedCandidates=nil;table.clear(rejected)
+                return 5
+            end
 
             -- Gửi một thao tác slot và đánh dấu đang chờ xác nhận.
             local function send(clear, slot, entry)
@@ -1281,6 +1310,10 @@ features.AutoEquipEnchant = {
                     return
                 end
             end
+            -- Đã khớp bộ sách: nghỉ một phút, trả bộ nhớ danh sách kho.
+            nextReview=os.clock()+60
+            cachedCandidates=nil;table.clear(rejected)
+            return 5
         end
 
         enchantJob = task.defer(function()
@@ -1290,7 +1323,7 @@ features.AutoEquipEnchant = {
                     lastError = tostring(err)
                     warn("[Auto Enchant] " .. lastError)
                 elseif ok then lastError = nil end
-                task.wait(1)
+                task.wait(ok and type(err)=="number" and err or 1)
             end
         end)
     end,
@@ -1464,7 +1497,6 @@ local function autoGift()
     giftJob = nil
 end
 
--- Xuất chức năng cấu hình Auto Gift cho tab Mail.
 features.MailAutoGift = {
     configureCatalog = function(values, resolve)
         assert(type(values) == "table", "lists.mail phải là bảng Class -> danh sách")
@@ -1684,7 +1716,6 @@ local function watchDrops()
     end
 end
 
--- Xuất chức năng cấu hình và bật webhook báo pet.
 features.WebhookEnabled = {
     getOptions = function() return table.clone(eventOptions) end,
     setUrl = function(value) webhookUrl = value:match("^%s*(.-)%s*$") end,
@@ -1776,7 +1807,6 @@ local function watchRank()
     end
 end
 
--- Xuất chức năng cấu hình và bật Webhook Rank.
 features.RankWebhookEnabled = {
     setUrl = function(value) rankWebhookUrl = value:match("^%s*(.-)%s*$") end,
     -- Nhận rank mục tiêu là số nguyên dương.
@@ -3066,7 +3096,7 @@ local function startDeepOptimize()
 end
 controller.deepMetrics=deepMetrics
 
--- Dùng chung quyền tắt cảnh 3D giữa Super và Stats Event.
+-- [OPT-RENDER] Nhiều caller dùng chung quyền tắt cảnh 3D.
 local function requestRendering(owner, off)
     if not controller.active then
         local current = environment.DuyDuyRankOptimize
@@ -3344,21 +3374,18 @@ local function updateState(key, enabled)
     refreshVisuals()
 end
 
--- Xuất toggle ẩn loot box và hiệu ứng liên quan.
 features.OptimizeDisableLootBoxes = {
     duy = function(enabled)
         updateState("lootBoxes", enabled)
     end,
 }
 
--- Xuất toggle thay vật thể trong zone bằng khối xám.
 features.OptimizeDisableObjects = {
     duy = function(enabled)
         updateState("objects", enabled)
     end,
 }
 
--- Xuất toggle tối ưu hiển thị tổng hợp.
 features.OptimizeSuper = {
     requestRendering = requestRendering,
     duy = function(enabled, shared)
@@ -3449,7 +3476,7 @@ return features
 
 end
 
--- ==================== CẤU HÌNH / VÒNG ĐỜI ====================
+-- ==================== LIFE: CẤU HÌNH / VÒNG ĐỜI ====================
 -- ANTI-AFK: luôn bật, không có control/launcher flag để tắt.
 local antiAfkStop
 local function startAntiAfk()
@@ -3687,7 +3714,8 @@ end
 function api.ReadOptimizeDiagnostics()
  local controller=getgenv().DuyDuyRankOptimize
  return {core=table.clone(coreCleanupMetrics),runtime=sceneAccess and sceneAccess.Metrics(),
-  scene=controller and controller.deepMetrics and table.clone(controller.deepMetrics)}
+  scene=controller and controller.deepMetrics and table.clone(controller.deepMetrics),
+  farm=all.FarmFastFarm and all.FarmFastFarm.metrics()}
 end
 -- [OPT-STARTUP] UI gọi sau các toggle Optimize, trước mọi toggle farm/rank.
 function api.WaitForOptimize(cancelled,timeout)
