@@ -1842,6 +1842,192 @@ return features
 
 end
 
+-- ==================== MAP ACCESS: MAP Ở STORAGE / VA CHẠM TỐI THIỂU ====================
+-- MapUtil giữ reference map; MapCmds chỉ raycast lớp giới hạn trong Workspace.
+moduleFactories.mapAccess=function()
+    local rs=game:GetService("ReplicatedStorage")
+    local lib=rs.Library
+    local worlds=require(lib.Util.WorldsUtil)
+    local mapUtil=require(lib.Util.MapUtil)
+    local mapCmds=require(lib.Client.MapCmds)
+    local records,bindings,tasks={},{},{}
+    local wanted,ready=false,true
+    local rootConnection,vault,collisionRoot,refreshWhitelist
+    local metrics={moved=0,parts=0,status="idle"}
+    local api={}
+    local function live(object)return object and object.Parent~=nil end
+    local function bind(target,key,value)
+        bindings[#bindings+1]={target=target,key=key,old=target[key],value=value}
+        target[key]=value
+    end
+    local function findWhitelist()
+        if not debug or type(debug.getupvalues)~="function"or type(debug.info)~="function"then return end
+        for _,value in pairs(debug.getupvalues(mapCmds.SetPetZoneScope))do
+            if type(value)=="function"and debug.info(value,"n")=="updateWhitelists"then return value end
+        end
+    end
+    local function forget(record,part)
+        local entry=record.parts[part]
+        if not entry then return end
+        for _,connection in ipairs(entry.connections)do connection:Disconnect()end
+        entry.copy:Destroy();record.parts[part]=nil;metrics.parts-=1
+    end
+    local function addPart(record,part)
+        if not wanted or record.parts[part]or not part:IsA("BasePart")or not part:IsDescendantOf(record.root)then return end
+        local parent=part.Parent
+        local zone=parent and parent.Parent and parent.Parent.Parent
+        local bound=parent and parent.Name=="BREAK_ZONES"and parent.Parent.Name=="INTERACT"
+            and zone and zone.Parent==record.root
+        -- Không clone mọi part CanCollide: một zone tải muộn có thể mang hàng chục nghìn part.
+        local ground=false
+        if not bound and part.CanCollide then
+            local node=part
+            while node and node~=record.root do
+                if (node.Name=="Ground"or node.Name=="GROUND")and node.Parent
+                    and (node.Parent.Name=="PARTS"or node.Parent.Name=="PARTS_LOD")then ground=true;break end
+                node=node.Parent
+            end
+        end
+        if not bound and not ground then return end
+        local container=record.floor
+        if bound then
+            local shell=record.shells[zone]
+            if not shell then
+                local folder=Instance.new("Folder");folder.Name=zone.Name;folder.Parent=record.collision
+                local interact=Instance.new("Folder");interact.Name="INTERACT";interact.Parent=folder
+                shell=Instance.new("Folder");shell.Name="BREAK_ZONES";shell.Parent=interact
+                record.shells[zone]=shell
+            end
+            container=shell
+        end
+        local copy=part:Clone()
+        if not copy then error("collision part is not Archivable: "..part.Name)end
+        for _,child in ipairs(copy:GetChildren())do child:Destroy()end
+        copy.Transparency=1;copy.Anchored=true;copy.CanTouch=false;copy.CastShadow=false
+        local entry={copy=copy,connections={}}
+        record.parts[part]=entry;metrics.parts+=1
+        local function sync()
+            if live(copy)then
+                copy.CFrame=part.CFrame;copy.Size=part.Size
+                copy.CanCollide=part.CanCollide;copy.CanQuery=part.CanQuery
+            end
+        end
+        copy.Parent=container;sync()
+        for _,property in ipairs({"CFrame","Size","CanCollide","CanQuery"})do
+            entry.connections[#entry.connections+1]=part:GetPropertyChangedSignal(property):Connect(sync)
+        end
+    end
+    local function restoreRecord(record)
+        for _,connection in ipairs(record.connections)do connection:Disconnect()end
+        -- Trả nền thật trước khi bỏ nền thay thế để tránh nhân vật rơi.
+        if record.root.Parent==vault then record.root.Parent=workspace end
+        for part in pairs(record.parts)do forget(record,part)end
+        record.collision:Destroy();record.floor:Destroy()
+        records[record.root.Name]=nil
+    end
+    local function relocate(root)
+        if not wanted or root.Parent~=workspace or not root.Name:match("^Map%d+$")then return end
+        if records[root.Name]then return end
+        local collision=Instance.new("Folder");collision.Name=root.Name;collision.Parent=collisionRoot
+        local floor=Instance.new("Folder");floor.Name=root.Name.."_Floors";floor.Parent=collisionRoot
+        local record={root=root,collision=collision,floor=floor,parts={},shells={},connections={}}
+        records[root.Name]=record
+        local ok,problem=pcall(function()
+            for _,part in ipairs(root:GetDescendants())do addPart(record,part)end
+            -- Chuyển sau khi đã dựng đầy đủ va chạm. Các lookup nhận lại map gốc qua getter.
+            root.Parent=vault
+            record.connections[1]=root.DescendantAdded:Connect(function(part)
+                if wanted and record.root.Parent==vault and part:IsA("BasePart")then
+                    local success,err=pcall(addPart,record,part)
+                    if not success then metrics.lastError=tostring(err)end
+                end
+            end)
+            record.connections[2]=root.DescendantRemoving:Connect(function(part)
+                forget(record,part)
+                local shell=record.shells[part]
+                if shell then shell.Parent.Parent:Destroy();record.shells[part]=nil end
+            end)
+            record.connections[3]=root.AncestryChanged:Connect(function()
+                if wanted and root.Parent~=vault then task.defer(function()
+                    if wanted and root.Parent~=vault and records[root.Name]==record then
+                        restoreRecord(record);pcall(refreshWhitelist)
+                    end
+                end)end
+            end)
+            refreshWhitelist()
+        end)
+        if not ok then restoreRecord(record);error(problem)end
+        metrics.moved+=1;metrics.status="map_outside_workspace"
+    end
+    local function queue(root,controller)
+        if tasks[root]then return end
+        tasks[root]=task.defer(function()
+            local started=os.clock()
+            while wanted and root.Parent==workspace do
+                local state=controller and controller.StartupState and controller.StartupState()
+                if state and state.ready then break end
+                if os.clock()-started>=45 then metrics.status="map_wait_timeout";tasks[root]=nil;ready=next(tasks)==nil;return end
+                task.wait(0.1)
+            end
+            if wanted and root.Parent==workspace then
+                local ok,problem=pcall(relocate,root)
+                if not ok then metrics.lastError=tostring(problem);metrics.status="map_fallback"end
+            end
+            tasks[root]=nil;ready=next(tasks)==nil
+        end)
+    end
+    function api.SetEnabled(on,controller)
+        if not on then
+            wanted=false;ready=true
+            if rootConnection then rootConnection:Disconnect();rootConnection=nil end
+            for _,thread in pairs(tasks)do pcall(task.cancel,thread)end;table.clear(tasks)
+            for _,record in pairs(records)do restoreRecord(record)end
+            for i=#bindings,1,-1 do local b=bindings[i];if b.target[b.key]==b.value then b.target[b.key]=b.old end end
+            table.clear(bindings)
+            if vault then vault:Destroy();vault=nil end
+            if collisionRoot then collisionRoot:Destroy();collisionRoot=nil end
+            if refreshWhitelist then pcall(refreshWhitelist)end
+            metrics.status="idle";return true
+        end
+        if wanted then return true end
+        local ok,value=pcall(findWhitelist)
+        if not ok or type(value)~="function"then metrics.status="native_whitelist_unavailable";return false end
+        refreshWhitelist=value;wanted=true;ready=false
+        vault=Instance.new("Folder");vault.Name="DuyDuyRankMaps";vault.Parent=rs
+        collisionRoot=Instance.new("Folder");collisionRoot.Name="DuyDuyRankCollision";collisionRoot.Parent=workspace
+        for _,key in ipairs({"GetMapFromWorld","GetMapFromWorldUnsafe"})do
+            local original=worlds[key]
+            bind(worlds,key,function(world,...)
+                local record=world and records[world.MapName]
+                if wanted and record and live(record.root)and worlds.IsOnWorld(world)then return record.root end
+                return original(world,...)
+            end)
+        end
+        local originalOptional=mapUtil.GetOptional
+        bind(mapUtil,"GetOptional",function(...)
+            -- Chỉ bộ dựng raycast dùng lớp mỏng; mọi caller khác vẫn nhận map dữ liệu gốc.
+            if wanted and debug.info(2,"f")==refreshWhitelist then
+                local world=worlds.GetWorld();local record=world and records[world.MapName]
+                if record and record.root.Parent==vault then return record.collision end
+            end
+            return originalOptional(...)
+        end)
+        rootConnection=workspace.ChildAdded:Connect(function(root)
+            if root.Name:match("^Map%d+$")then ready=false;queue(root,controller)end
+        end)
+        local found=false
+        for _,root in ipairs(workspace:GetChildren())do
+            if root.Name:match("^Map%d+$")then found=true;queue(root,controller)end
+        end
+        if not found then ready=true end
+        return true
+    end
+    function api.IsReady()return ready end
+    function api.Metrics()local r=table.clone(metrics);r.ready=ready;return r end
+    function api.Stop()api.SetEnabled(false)end
+    return api
+end
+
 -- ==================== STATIC SCENE ARCHIVE ====================
 -- Codec đóng gói dữ liệu, không chạy worker hoặc sửa cảnh khi require.
 moduleFactories.sceneArchive=function()
@@ -3687,6 +3873,7 @@ api.Defaults={FarmAutoTap=true,FarmInfinityPetSpeed=true,FarmFastFarm=false,
  WebhookEnabled=true,RankWebhookEnabled=true,MailAutoClaim=true,
  FarmAutoPetSlot=true,FarmAutoEggSlot=true,FarmAutoBuyNextArea=true}
 local loaded,all={},{}
+local mapAccess
 local backgroundStarted=false
 local rankMode=false
 local rankSettings={"FarmAutoPetSlot","FarmAutoEggSlot","FarmAutoBuyNextArea"}
@@ -3715,7 +3902,7 @@ function api.ReadOptimizeDiagnostics()
  local controller=getgenv().DuyDuyRankOptimize
  return {core=table.clone(coreCleanupMetrics),runtime=sceneAccess and sceneAccess.Metrics(),
   scene=controller and controller.deepMetrics and table.clone(controller.deepMetrics),
-  farm=all.FarmFastFarm and all.FarmFastFarm.metrics()}
+  farm=all.FarmFastFarm and all.FarmFastFarm.metrics(),map=mapAccess and mapAccess.Metrics()}
 end
 -- [OPT-STARTUP] UI gọi sau các toggle Optimize, trước mọi toggle farm/rank.
 function api.WaitForOptimize(cancelled,timeout)
@@ -3727,7 +3914,8 @@ function api.WaitForOptimize(cancelled,timeout)
   local state=controller.StartupState and controller.StartupState()
   local coreDone=not controller.states.super or(coreCleanupMetrics.checks or 0)>=4
   if state and state.error then return false,"initial sweep: "..state.error end
-  if state and state.ready and coreDone then return true end
+  if state and state.ready and coreDone
+      and (not controller.states.super or not mapAccess or mapAccess.IsReady())then return true end
   if os.clock()-started>=(timeout or 90)then
    return false,"optimization startup timed out; farm was not started"
   end
@@ -3798,6 +3986,7 @@ local function suppressGameUI(on)
 end
 function api.Stop()
  backgroundStarted=false
+ if mapAccess then mapAccess.Stop();mapAccess=nil end
  if all.RankFarmSupport then all.RankFarmSupport.Stop()end
  if fastHatchStop then fastHatchStop();fastHatchStop=nil end
  if antiAfkStop then antiAfkStop();antiAfkStop=nil end
@@ -3813,6 +4002,8 @@ function api.Configure(config,gui,options)
  config=config or {}
  backgroundStarted=false
  protectedGui=gui
+ if mapAccess then mapAccess.Stop()end
+ mapAccess=moduleFactories.mapAccess()
  if sceneAccess then sceneAccess.Stop()end
  sceneAccess=moduleFactories.sceneAccess()
  all.RankSceneAccess=sceneAccess
@@ -3847,9 +4038,11 @@ function api.Configure(config,gui,options)
  super.restoreCoreUI=function()restoreCoreUI(true)end
  local original=super.duy
  super.duy=function(on,shared)
+  if not on and mapAccess then mapAccess.SetEnabled(false)end
   sceneAccess.SetEnabled(on)
   original(on,shared)
   suppressGameUI(on)
+  if on and mapAccess then mapAccess.SetEnabled(true,getgenv().DuyDuyRankOptimize)end
  end
  if config.mode=="normal" then
   for id,feature in pairs(all) do
