@@ -2210,6 +2210,8 @@ local queue, pending = {}, setmetatable({}, {__mode="k"})
 local scanStack = {}
 local first, last = 1, 0
 local processing = false
+local initialSweepDone=true
+local initialSweepError
 local syncItemPopups
 local deepJob
 local nativeVisuals
@@ -2888,6 +2890,7 @@ local function suspendCosmeticCallbacks()
 end
 local function stopDeepOptimize()
     deepStarted=false
+    deepMetrics.callbacksReady=false
     if nativeVisuals then nativeVisuals.Stop();nativeVisuals=nil end
     if deepJob then pcall(task.cancel,deepJob);deepJob=nil end
     for _,connection in ipairs(deepConnections)do connection:Disconnect()end
@@ -2912,6 +2915,7 @@ end
 local function startDeepOptimize()
     if deepStarted then return end
     deepStarted=true
+    deepMetrics.callbacksReady=false
     nativeVisuals=moduleFactories.rankVisuals(function()return controller.active and states.super end,deepMetrics)
     if sceneInstancing.InstanceGlobalEnter then
         sceneEnterConnection=sceneInstancing.InstanceGlobalEnter:Connect(function()restoreGeometry(true)end)
@@ -3054,6 +3058,7 @@ local function startDeepOptimize()
         if deepStarted and states.super then
             suspendCosmeticCallbacks()
             if nativeVisuals then nativeVisuals.RefreshCallbacks()end
+            deepMetrics.callbacksReady=true
         end
     end)
     deepTimers[timer]=true
@@ -3190,8 +3195,9 @@ local function startProcessing()
     task.defer(function()
         local lastError
         while controller.active and (first<=last or #scanStack>0) do
-            local deadline = os.clock()+0.00075
-            for step=1,64 do
+            local startup=not initialSweepDone
+            local deadline = os.clock()+(startup and 0.0015 or 0.00075)
+            for step=1,(startup and 128 or 64) do
                 if os.clock()>=deadline then break end
                 -- Dành lượt định kỳ cho thay đổi mới trong khi quét cảnh ban đầu.
                 local object,walk
@@ -3201,6 +3207,7 @@ local function startProcessing()
                 if not object then break end
                 local ok, problem=pcall(processVisualEntry,object,walk)
                 if not ok and tostring(problem)~=lastError then
+                    if startup then initialSweepError=tostring(problem)end
                     lastError=tostring(problem)
                     warn("[Optimize] " .. lastError)
                 end
@@ -3209,6 +3216,7 @@ local function startProcessing()
         end
         table.clear(queue);table.clear(pending);table.clear(scanStack)
         first,last,processing=1,0,false
+        initialSweepDone=true
         if controller.active and controller.refreshEvent and not states.super then
             controller.refreshEvent = false
             refreshEventVisuals()
@@ -3250,6 +3258,8 @@ end
 -- Chỉ quét khi đổi trạng thái; xử lý theo lô, không quét lại toàn map mỗi frame.
 local function refreshVisuals()
     table.clear(scanStack)
+    initialSweepDone=not anyVisual()
+    initialSweepError=nil
     if anyVisual() then
         watchRoots()
         scanStack[1]=table.clone(visualRoots)
@@ -3407,6 +3417,15 @@ features.OptimizeFpsLimit = {
 }
 
 controller.states=states
+-- [OPT-STARTUP] Chỉ phản ánh trạng thái, không quét cây để kiểm tra sẵn sàng.
+controller.StartupState=function()
+    local ready=not anyVisual()or(initialSweepDone and not processing
+        and(not states.super or(deepMetrics.callbacksReady==true and deepJob==nil)))
+    return {ready=ready,active=controller.active,error=initialSweepError,
+        visualPending=math.max(0,last-first+1),scanning=#scanStack>0,
+        callbacksReady=not states.super or deepMetrics.callbacksReady==true,
+        archivePending=deepJob~=nil}
+end
 controller.stop=function()
     if not controller.active then return end
     states.super,states.objects,states.lootBoxes=false,false,false
@@ -3641,6 +3660,7 @@ api.Defaults={FarmAutoTap=true,FarmInfinityPetSpeed=true,FarmFastFarm=false,
  WebhookEnabled=true,RankWebhookEnabled=true,MailAutoClaim=true,
  FarmAutoPetSlot=true,FarmAutoEggSlot=true,FarmAutoBuyNextArea=true}
 local loaded,all={},{}
+local backgroundStarted=false
 local rankMode=false
 local rankSettings={"FarmAutoPetSlot","FarmAutoEggSlot","FarmAutoBuyNextArea"}
 local desiredRankSettings={}
@@ -3668,6 +3688,28 @@ function api.ReadOptimizeDiagnostics()
  local controller=getgenv().DuyDuyRankOptimize
  return {core=table.clone(coreCleanupMetrics),runtime=sceneAccess and sceneAccess.Metrics(),
   scene=controller and controller.deepMetrics and table.clone(controller.deepMetrics)}
+end
+-- [OPT-STARTUP] UI gọi sau các toggle Optimize, trước mọi toggle farm/rank.
+function api.WaitForOptimize(cancelled,timeout)
+ local started=os.clock()
+ while true do
+  if cancelled and cancelled()then return false,"cancelled"end
+  local controller=getgenv().DuyDuyRankOptimize
+  if not controller or not controller.active then return true end
+  local state=controller.StartupState and controller.StartupState()
+  local coreDone=not controller.states.super or(coreCleanupMetrics.checks or 0)>=4
+  if state and state.error then return false,"initial sweep: "..state.error end
+  if state and state.ready and coreDone then return true end
+  if os.clock()-started>=(timeout or 90)then
+   return false,"optimization startup timed out; farm was not started"
+  end
+  task.wait(0.05)
+ end
+end
+function api.StartBackground()
+ if backgroundStarted then return end
+ backgroundStarted=true
+ if all.RankFarmSupport then all.RankFarmSupport.StartToys()end
 end
 local coreStates={}
 local topbarState
@@ -3727,6 +3769,7 @@ local function suppressGameUI(on)
  uiAddedConnection=pg.ChildAdded:Connect(hide)
 end
 function api.Stop()
+ backgroundStarted=false
  if all.RankFarmSupport then all.RankFarmSupport.Stop()end
  if fastHatchStop then fastHatchStop();fastHatchStop=nil end
  if antiAfkStop then antiAfkStop();antiAfkStop=nil end
@@ -3738,8 +3781,9 @@ function api.Stop()
  if loaded.optimize and opt and opt.stop then pcall(opt.stop) end
  if sceneAccess then sceneAccess.Stop();sceneAccess=nil end
 end
-function api.Configure(config,gui)
+function api.Configure(config,gui,options)
  config=config or {}
+ backgroundStarted=false
  protectedGui=gui
  if sceneAccess then sceneAccess.Stop()end
  sceneAccess=moduleFactories.sceneAccess()
@@ -3791,7 +3835,7 @@ function api.Configure(config,gui)
  all.RankBackground={duy=function(on)api.SetRankMode(on)end}
  startAntiAfk()
  startFastHatch()
- all.RankFarmSupport.StartToys()
+ if not(options and options.deferBackground)then api.StartBackground()end
  return all
 end
 return api
