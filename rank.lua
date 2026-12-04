@@ -12,6 +12,12 @@ local save = require(lib.Client.Save)
 local dir = require(lib.Directory)
 local ranks = require(lib.Util.RanksUtil)
 local job
+local sharedQuestFeatures
+local function backgroundQuestWork(key,fn,...)
+    local queue=sharedQuestFeatures and sharedQuestFeatures.RankBackgroundQueue
+    if queue then return queue.Run(key,fn,...)end
+    return fn(...)
+end
 
 -- [FIXED-RANK-REWARDS] Cache fixed thresholds per rank; only read Save rank progress.
 local rankRewardSchedules={}
@@ -44,7 +50,7 @@ features.RankAutoClaimReward={
         if not on then return end
         job=task.defer(function()
             while true do
-                pcall(rankRewardStep)
+                pcall(backgroundQuestWork,"rankReward",rankRewardStep)
                 task.wait(5)
             end
         end)
@@ -307,7 +313,6 @@ independentState.active = false
 independentState.states = independentState.states or {}
 independentState.pending = independentState.pending or {}
 local rankController = { active = true, session = independentState }
-local sharedQuestFeatures
 local function stopRankQuests()
     independentState.active = false
     if independentQuestJob then pcall(task.cancel, independentQuestJob); independentQuestJob = nil end
