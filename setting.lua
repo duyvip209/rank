@@ -381,28 +381,20 @@ local petCmds = require(client.PetCmds)
 local breakableFrontend = require(client.BreakableFrontend)
 local zoneParentType = require(client.Parent.Types.Breakables).ParentType.Zone
 local fastFarmState
-local targetPool:any={models={},list={},indices={},pending={},connections={},records={},nextScan=0}
+local targetPool:any={models={},pending={},connections={},records={},nextScan=0}
 local farmMetrics={scans=0,bulkSends=0,taps=0}
 local function resetTargetPool()
     for _,connection in ipairs(targetPool.connections) do connection:Disconnect() end
-    targetPool={models={},list={},indices={},pending={},connections={},records={},nextScan=0}
+    targetPool={models={},pending={},connections={},records={},nextScan=0}
 end
 local function removeTarget(model)
     targetPool.models[model]=nil;targetPool.pending[model]=nil;targetPool.records[model]=nil
-    local index=targetPool.indices[model]
-    if not index then return end
-    local last=table.remove(targetPool.list)
-    targetPool.indices[model]=nil
-    if index<=#targetPool.list then
-        targetPool.list[index]=last;targetPool.indices[last]=index
-    end
 end
 local function includeTarget(model)
     local parentType,parentId=model:GetAttribute("ParentType"),model:GetAttribute("ParentID")
     if parentType==nil or parentId==nil then targetPool.pending[model]=true
     elseif parentType==zoneParentType and parentId==targetPool.zone and not targetPool.models[model] then
         targetPool.models[model]=true
-        table.insert(targetPool.list,model);targetPool.indices[model]=#targetPool.list
     end
 end
 
@@ -423,7 +415,7 @@ local function refreshTargetPool(zone)
     end
     if os.clock()>=targetPool.nextScan then
         targetPool.nextScan=os.clock()+15;farmMetrics.scans+=1
-        table.clear(targetPool.models);table.clear(targetPool.list);table.clear(targetPool.indices);table.clear(targetPool.pending);table.clear(targetPool.records)
+        table.clear(targetPool.models);table.clear(targetPool.pending);table.clear(targetPool.records)
         for _,model in ipairs(folder:GetChildren()) do includeTarget(model) end
     end
     for model in pairs(targetPool.pending) do
@@ -466,21 +458,6 @@ local function fastFarmTargets(zone,skipSort,buffer)
     end) end
     return targets
 end
-local function fastTapTarget(zone)
-    local folder=refreshTargetPool(zone)
-    if not folder then return nil end
-    -- Tap chỉ cần một đích: không dựng/sắp cả danh sách ở nhịp0.08s.
-    for _=1,8 do
-        local count=#targetPool.list
-        if count==0 then return nil end
-        local uid=readTarget(targetPool.list[math.random(count)],folder,zone)
-        if uid then return uid end
-    end
-    -- Nhiều breaker vừa chết: vẫn tìm hết để không bỏ sót đích hợp lệ.
-    local targets=fastFarmTargets(zone,true)
-    return #targets>0 and targets[math.random(#targets)].uid or nil
-end
-
 -- Thu hồi pet còn nhắm vào breaker do Fast Farm gán.
 local function clearFastFarmTargets(pets, assigned)
     for _, pet in pairs(pets) do
@@ -572,10 +549,6 @@ local function fastFarmStep(state)
         state.nextSend = now + 0.35
     end
     state.spareAssigned,state.assigned = state.assigned,assigned
-    if not jobs.tap then
-        net.UnreliableFire("Breakables_PlayerDealDamage", targets[1].uid)
-        farmMetrics.taps+=1
-    end
 end
 
 -- Bật Fast Farm từ toggle có sẵn trong tab farm.
@@ -591,27 +564,16 @@ features.FarmFastFarm = {
             local state = fastFarmState
             fastFarmState = nil
             clearFastFarmTargets(playerPet.GetByPlayer(player) or {}, state.assigned)
-            if not jobs.tap then resetTargetPool() end
+            resetTargetPool()
         end
     end,
 }
 
 
--- Tự đánh một breakable ngẫu nhiên trong zone hiện tại.
+-- Flag cũ vẫn hợp lệ cho launcher; không khởi tạo worker hoặc gửi hit người chơi.
 features.FarmAutoTap = {
-    duy = function(on)
-        run("tap", on, 0.08, function()
-            local zone = map.GetCurrentZone()
-            if not zone then return end
-
-            local uid=fastTapTarget(zone)
-            if uid then
-                net.UnreliableFire("Breakables_PlayerDealDamage", uid)
-                farmMetrics.taps+=1
-            end
-        end)
-        if not on and not jobs.fastFarm then resetTargetPool() end
-    end,
+    disabled=true,
+    duy=function()end,
 }
 features.FarmFastFarm.metrics=function()
     local result=table.clone(farmMetrics)
@@ -3867,7 +3829,7 @@ end
 -- ==================== HATCH FX END ====================
 
 local api={}
-api.Defaults={FarmAutoTap=true,FarmInfinityPetSpeed=true,FarmFastFarm=false,
+api.Defaults={FarmAutoTap=false,FarmInfinityPetSpeed=true,FarmFastFarm=false,
  FarmAutoCollectOrb=true,OptimizeDisableLootBoxes=true,OptimizeDisableObjects=true,
  OptimizeSuper=true,OptimizeFpsLimit=false,AutoOpenGifts=true,AutoClaimFreeGift=true,AutoEquipEnchant=true,
  WebhookEnabled=true,RankWebhookEnabled=true,MailAutoClaim=true,
