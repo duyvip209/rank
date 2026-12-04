@@ -907,7 +907,10 @@ end
 -- BACKGROUND SETTINGS: API qua registry, không tạo nút.
 local function registerBackground(id,feature)
  local control={value=false}
- function control:Set(value) assert(type(value)=="boolean");self.value=value end
+ function control:Set(value)
+  assert(type(value)=="boolean")
+  self.value=not feature.disabled and value or false
+ end
  registry:Register(id,"toggle",control,function(on) feature.duy(on,features) end,
   {name=id,tab="Background"})
  registered[#registered+1]=id
