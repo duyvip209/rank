@@ -277,7 +277,7 @@ local function configureBackground(registerBackground)
     assert(type(settings)=="table" and type(settings.Configure)=="function"
      and type(settings.Stop)=="function" and type(settings.Defaults)=="table",
      "setting.lua must return Configure, Stop and Defaults")
-    local background=settings.Configure(launchConfig,gui)
+    local background=settings.Configure(launchConfig,gui,{deferBackground=true})
     -- Adapter cho setting rank cũ; bản mới trả RankBackground trực tiếp.
     if not background.RankBackground and type(settings.SetRankMode)=="function" then
         background.RankBackground={duy=settings.SetRankMode}
@@ -949,7 +949,22 @@ local function finish()
                 end
             end
         end
-        registry:Apply(merged)
+        -- [UI-STARTUP] Giá trị → Optimize → đợi lượt dọn đầu → farm/rank.
+        registry:Apply(merged,"values")
+        local optimize,gameplay={},{}
+        for id,value in pairs(merged)do
+            if known[id]=="toggle"then
+                if id:match("^Optimize")then optimize[id]=value else gameplay[id]=value end
+            end
+        end
+        registry:Apply(optimize,"toggles")
+        if type(settings.WaitForOptimize)=="function"then
+            local ready,reason=settings.WaitForOptimize(function()return controller.stopped end)
+            assert(ready,"[Rank startup] "..tostring(reason))
+        end
+        if controller.stopped then return end
+        if type(settings.StartBackground)=="function"then settings.StartBackground()end
+        registry:Apply(gameplay,"toggles")
         local actions={}
         for _,action in ipairs(launchConfig.actions or {}) do
             local id=type(action)=="table" and action.set
