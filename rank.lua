@@ -1,13 +1,11 @@
 -- DUY_DUY_RANK_V1
 -- Repo duyvip453/rank: local rank2.lua -> GitHub rank.lua.
--- RK-* là nhiệm vụ/progression; ST-* là thống kê chung, không tải event.lua.
+-- Mục lục: REWARDS | QUEST | RETRY | MATERIALS | INDEPENDENT | ACTIONS | STATS | MODE.
 -- Logic nhiệm vụ độc lập, không dựng GUI.
--- Dùng mốc của UI hoặc thời điểm tải rank khi chạy riêng.
 local startedAt, areaData = ...
 local scriptStartedAt = type(startedAt) == "number" and startedAt or os.clock()
 local features = {}
 
--- Phần dùng chung
 local lib = game:GetService("ReplicatedStorage").Library
 local net = require(lib.Client.Network)
 local save = require(lib.Client.Save)
@@ -54,7 +52,7 @@ features.RankAutoClaimReward={
 }
 -- [FIXED-RANK-REWARDS] END
 
--- Auto rank quest / Khu vực và cấu hình
+-- ==================== RK-QUEST: KHU VỰC / PHÂN LOẠI ====================
 local player = game:GetService("Players").LocalPlayer
 local zones = require(lib.Client.ZoneCmds)
 local eggs = require(lib.Client.EggCmds)
@@ -225,6 +223,13 @@ local function selectQuest(goals)
 end
 
 -- Vòng quest cần di chuyển/hatch/đánh; nhóm thuốc/sách có worker riêng.
+-- [RK-RETRY] Lỗi của cả máy/khu: ngừng thử các stack khác trong cùng lượt.
+local function requestRetry(message)
+    local reason=tostring(message or ""):lower()
+    if reason:find("haven't unlocked",1,true) or reason:find("not unlocked",1,true) then return 10 end
+    if reason:find("too quickly",1,true) or reason:find("cooldown",1,true)
+        or reason:find("too many requests",1,true) then return 3 end
+end
 local function runQuest(quest, action)
     local repeatCollect = quest.kind == "collectPotion" or quest.kind == "collectEnchant"
     local repeatSummon = quest.kind == "coinJar" or quest.kind == "comet"
@@ -235,6 +240,7 @@ local function runQuest(quest, action)
     local nextAttempt = 0
     local sentAtProgress
     local lastMessage
+    local busyAttempts=0
 
     while true do
         -- Đổi world giữa chừng: nhả quest để vòng ngoài xin teleport lại.
@@ -255,8 +261,12 @@ local function runQuest(quest, action)
                     local reason=tostring(message):lower()
                     -- Vật thể hiện có phải được đánh xong trước khi triệu hồi tiếp.
                     -- Không gọi Invoke mỗi frame trong lúc server đã từ chối.
-                    local delay=reason:find("already something in this area",1,true) and 2 or (ok and 1 or 3)
+                    local busy=reason:find("already something in this area",1,true)
+                    busyAttempts=busy and math.min(3,busyAttempts+1) or 0
+                    local delay=busy and math.min(2,0.5+0.5*busyAttempts) or (ok and 1 or 3)
                     retryDelay=math.max(tonumber(retryDelay) or 0,delay)
+                elseif repeatSummon then
+                    busyAttempts=0
                 end
                 if repeatCollect and message then
                     local reason = tostring(message):lower()
@@ -311,7 +321,6 @@ rankController.Stop = function()
 end
 rankEnvironment.DuyDuyRankQuest = rankController
 
--- Xuất toggle chung; không cần bật thêm nút cho nhóm thuốc/sách.
 features.RankAutoQuest = {
     duy = function(on, allFeatures)
         if not rankController.active then return end
@@ -404,7 +413,7 @@ local function invokeMachine(remote, uid, count)
     return true
 end
 
--- Khai báo cấu hình máy nâng cấp cho Potion và Enchant.
+-- ==================== RK-MATERIALS: POTION / ENCHANT ====================
 local upgradeMachines = {
     Potion = {
         directory = dir.Potions,
@@ -506,6 +515,8 @@ local function collectByUpgrading(quest, category)
             local ok, success, reason = pcall(net.Invoke, remote, stack.uid, count)
             if ok and success then return true, nil, 3 end
             lastError = (ok and reason or success) or "Máy từ chối nâng cấp"
+            local delay=requestRetry(lastError)
+            if delay then return false,lastError,delay end
         else
             table.insert(partialStacks, stack)
         end
@@ -516,16 +527,16 @@ local function collectByUpgrading(quest, category)
         local ok, success, reason = pcall(net.Invoke, remote .. "Bulk", batch)
         if ok and success then return true, nil, 3 end
         lastError = (ok and reason or success) or "Máy từ chối nâng cấp theo lô"
+        local delay=requestRetry(lastError)
+        if delay then return false,lastError,delay end
     end
     return false, lastError or "Chưa đủ nguyên liệu để Collect đúng số lượng"
 end
 
--- Tạo đúng số Potion còn thiếu cho quest Collect.
 function questActions.collectPotion(quest)
     return collectByUpgrading(quest, "Potion")
 end
 
--- Tạo đúng số Enchant còn thiếu cho quest Collect.
 function questActions.collectEnchant(quest)
     return collectByUpgrading(quest, "Enchant")
 end
@@ -562,13 +573,17 @@ local function independentQuestStep(session)
     for uid in pairs(session.states) do if not live[uid] then session.states[uid]=nil end end
     local now = os.clock()
     for category,pending in pairs(session.pending) do
-        if not live[pending.uid] or materialChanged(category,pending.snapshot) then
+        if not live[pending.uid] then
             session.pending[category] = nil
-        elseif now-pending.at>=10 then
-            -- Không có inventory/goal xác nhận: cho thử lại có giới hạn, không spam.
-            local state = session.states[pending.uid]
-            if state then state.sentAtProgress=nil end
-            session.pending[category] = nil
+        elseif now>=(pending.nextCheck or 0) then
+            pending.nextCheck=now+0.5
+            if materialChanged(category,pending.snapshot) then
+                session.pending[category] = nil
+            elseif now-pending.at>=10 then
+                local state = session.states[pending.uid]
+                if state then state.sentAtProgress=nil end
+                session.pending[category] = nil
+            end
         end
     end
 
@@ -606,9 +621,10 @@ local function independentQuestStep(session)
         local delay = math.max(3,tonumber(retryDelay) or 0)
         if message then
             local reason = tostring(message):lower()
+            delay=math.max(delay,requestRetry(message) or 0)
             if reason:find("too quickly",1,true) or reason:find("cooldown",1,true)
                 or reason:find("too many requests",1,true) or reason:match("wait%s+[%d.]+%s*second") then
-                state.backoff = math.min(30,math.max(3,state.backoff or 1)*2)
+                state.backoff = math.min(6,math.max(3,(state.backoff or 2)*1.5))
                 delay = math.max(delay,state.backoff,tonumber(reason:match("([%d.]+)%s*second")) or 0)
             end
             if message~=state.lastMessage then
@@ -633,7 +649,7 @@ startIndependentQuests = function(session)
 end
 -- [RANK-INDEPENDENT] END
 
--- Mở trứng ở đúng điểm. Legendary có thể cần nhiều lượt trước khi tăng tiến độ.
+-- ==================== RK-ACTIONS: HATCH / GOLD / RAINBOW / SUMMON ====================
 local function hatch(eggId, position, fastHatch)
     if require(lib.Variables).IsUsingCannon then return false, nil, 0.25 end
     local atEgg = goToPosition(position)
@@ -710,22 +726,18 @@ local function summon(position, itemId, remote)
     return false
 end
 
--- Dùng Comet trong kho để triệu hồi cho quest.
 function questActions.comet()
     return summon(waitPosition, "Comet", "Comet_Spawn")
 end
 
--- Dùng Basic Coin Jar trong kho để triệu hồi cho quest.
 function questActions.coinJar()
     return summon(waitPosition, "Basic Coin Jar", "CoinJar_Spawn")
 end
 
--- Dùng Mini Pinata trong kho để triệu hồi cho quest.
 function questActions.pinata()
     return summon(waitPosition, "Mini Pinata", "MiniPinata_Consume")
 end
 
--- Dùng Mini Lucky Block trong kho để triệu hồi cho quest.
 function questActions.luckyBlock()
     return summon(waitPosition, "Mini Lucky Block", "MiniLuckyBlock_Consume")
 end
