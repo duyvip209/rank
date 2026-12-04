@@ -1,6 +1,6 @@
 -- DUY_DUY_SETTINGS_V1
 -- Repo duyvip453/rank: local setting2.lua -> GitHub setting.lua.
--- Mục lục: CFG-ID | SCENE-ACCESS | FARM | AUTOMATIC | MAIL | WEBHOOK | OPT | LIFE.
+-- Mục lục: CFG-ID | BACKGROUND-QUEUE | SCENE-ACCESS | FARM | AUTOMATIC | MAIL | WEBHOOK | OPT | LIFE.
 -- Defaults / SetRankMode / Configure / Stop đặt cuối; anti-AFK luôn bật khi Configure.
 -- Mỗi factory tự quản worker/cache; Configure nối các tính năng ở cuối file.
 local areaData = ... -- Pure data supplied once by UI.lua / area_data.lua.
@@ -67,6 +67,81 @@ end
 
 end)()
 local moduleFactories={}
+local backgroundQueue
+
+-- [BACKGROUND-QUEUE] Một tác vụ phụ mỗi lượt; không dùng cho farm/hatch/quest.
+-- Caller chờ bằng coroutine, không polling mỗi frame. Queue chỉ giữ một lượt/worker.
+moduleFactories.backgroundQueue=function()
+    local queue,worker,current={},nil,nil
+    local active=true
+    local metrics={done=0,failed=0,cancelled=0,peak=0}
+    local api={}
+    local function resume(ticket,results)
+        local caller=ticket.caller
+        ticket.fn,ticket.args,ticket.caller=nil,nil,nil
+        if caller and coroutine.status(caller)~="dead" then
+            task.defer(caller,table.unpack(results,1,results.n))
+        end
+    end
+    local function pump()
+        while active and #queue>0 do
+            current=table.remove(queue,1)
+            if coroutine.status(current.caller)=="dead" then
+                metrics.cancelled+=1
+                current.fn,current.args,current.caller=nil,nil,nil
+            else
+                metrics.running=current.key
+                local results=table.pack(pcall(current.fn,table.unpack(current.args,1,current.args.n)))
+                metrics.done+=1
+                if not results[1]then metrics.failed+=1 end
+                resume(current,results)
+                metrics.running=nil
+                current=nil
+                task.wait(0.15)
+            end
+            current=nil
+        end
+        worker=nil
+    end
+    function api.Run(key,fn,...)
+        assert(active,"Background queue stopped")
+        -- Cho phép helper trong một lượt gọi helper khác mà không tự chờ chính nó.
+        if coroutine.running()==worker then return fn(...)end
+        -- Dọn lượt có caller đã bị toggle/reload hủy, không giữ closure/kho cũ.
+        for i=#queue,1,-1 do
+            if coroutine.status(queue[i].caller)=="dead"then
+                local stale=table.remove(queue,i)
+                stale.fn,stale.args,stale.caller=nil,nil,nil
+                metrics.cancelled+=1
+            end
+        end
+        assert(#queue<32,"Background queue is full")
+        queue[#queue+1]={key=key,fn=fn,args=table.pack(...),caller=coroutine.running()}
+        metrics.peak=math.max(metrics.peak,#queue)
+        if not worker then worker=task.defer(pump)end
+        local results=table.pack(coroutine.yield())
+        if not results[1]then error(results[2],0)end
+        return table.unpack(results,2,results.n)
+    end
+    function api.Metrics()
+        local result=table.clone(metrics)
+        result.pending=#queue;result.active=active
+        return result
+    end
+    function api.Stop()
+        if not active then return end
+        active=false
+        if worker then pcall(task.cancel,worker);worker=nil end
+        if current then resume(current,table.pack(false,"Background queue stopped"));current=nil end
+        for _,ticket in ipairs(queue)do resume(ticket,table.pack(false,"Background queue stopped"))end
+        table.clear(queue);metrics.running=nil
+    end
+    return api
+end
+local function backgroundWork(key,fn,...)
+    if backgroundQueue then return backgroundQueue.Run(key,fn,...)end
+    return fn(...)
+end
 
 -- [RANK-SCENE-ACCESS] Live references shared by native and our workers.
 -- Keep native Save/frontend data; relocate only folders whose callers were verified.
@@ -323,7 +398,7 @@ local orbDist = orb.CollectDistance
 local jobs = {}
 local workerMetrics = {}
 
--- [FARM-WORKERS] Một task/khóa; diagnostics đo thời gian gồm cả chờ Network, không phải CPU riêng.
+-- [FARM-WORKERS] Wall time gồm chờ Network/hàng đợi, không phải CPU riêng.
 local function run(key, on, delay, step)
     if jobs[key] then
         task.cancel(jobs[key])
@@ -338,7 +413,10 @@ local function run(key, on, delay, step)
                     continue
                 end
                 local started=os.clock()
-                local ok, more = pcall(step)
+                local ok, more
+                if key=="petSlot"or key=="eggSlot"then
+                    ok,more=pcall(backgroundWork,key,step)
+                else ok,more=pcall(step)end
                 local elapsed=os.clock()-started
                 local metric=workerMetrics[key]
                 if not metric then metric={calls=0,seconds=0,maxSeconds=0,failures=0};workerMetrics[key]=metric end
@@ -1056,7 +1134,7 @@ features.AutoClaimFreeGift={
             local cursor=1
             while true do
                 if #freeGiftIDs>0 then
-                    pcall(net.Invoke,"Redeem Free Gift",freeGiftIDs[cursor])
+                    pcall(backgroundWork,"freeGift",net.Invoke,"Redeem Free Gift",freeGiftIDs[cursor])
                     cursor=cursor%#freeGiftIDs+1
                 end
                 task.wait(FREE_GIFT_INTERVAL)
@@ -1070,7 +1148,7 @@ local function openSelectedGifts()
         local count=#selectedGiftIDs
         if count>0 then
             if cursor>count then cursor=1 end
-            pcall(net.Invoke,"GiftBag_Open",selectedGiftIDs[cursor],1)
+            pcall(backgroundWork,"openGift",net.Invoke,"GiftBag_Open",selectedGiftIDs[cursor],1)
             cursor=cursor%count+1
         end
         task.wait(GIFT_OPEN_INTERVAL)
@@ -1280,7 +1358,7 @@ features.AutoEquipEnchant = {
 
         enchantJob = task.defer(function()
             while true do
-                local ok, err = pcall(step)
+                local ok, err = pcall(backgroundWork,"equipEnchant",step)
                 if not ok and tostring(err) ~= lastError then
                     lastError = tostring(err)
                     warn("[Auto Enchant] " .. lastError)
@@ -1320,7 +1398,7 @@ features.MailAutoClaim = {
 
         mailJob = task.defer(function()
             while true do
-                local ok, result, message = pcall(net.Invoke, "Mailbox: Claim All")
+                local ok, result, message = pcall(backgroundWork,"claimMail",net.Invoke,"Mailbox: Claim All")
                 local responseText = string.lower(tostring(message or result or ""))
                 local cooldown = responseText:find("wait") and responseText:find("second")
                 task.wait(cooldown and 30 or 5)
@@ -3864,7 +3942,8 @@ function api.ReadOptimizeDiagnostics()
  local controller=getgenv().DuyDuyRankOptimize
  return {core=table.clone(coreCleanupMetrics),runtime=sceneAccess and sceneAccess.Metrics(),
   scene=controller and controller.deepMetrics and table.clone(controller.deepMetrics),
-  farm=all.FarmFastFarm and all.FarmFastFarm.metrics(),map=mapAccess and mapAccess.Metrics()}
+  farm=all.FarmFastFarm and all.FarmFastFarm.metrics(),map=mapAccess and mapAccess.Metrics(),
+  background=backgroundQueue and backgroundQueue.Metrics()}
 end
 -- [OPT-STARTUP] UI gọi sau các toggle Optimize, trước mọi toggle farm/rank.
 function api.WaitForOptimize(cancelled,timeout)
@@ -3959,11 +4038,15 @@ function api.Stop()
  local opt=getgenv().DuyDuyRankOptimize
  if loaded.optimize and opt and opt.stop then pcall(opt.stop) end
  if sceneAccess then sceneAccess.Stop();sceneAccess=nil end
+ if backgroundQueue then backgroundQueue.Stop();backgroundQueue=nil end
 end
 function api.Configure(config,gui,options)
  config=config or {}
  backgroundStarted=false
  protectedGui=gui
+ if backgroundQueue then backgroundQueue.Stop()end
+ backgroundQueue=moduleFactories.backgroundQueue()
+ all.RankBackgroundQueue=backgroundQueue
  if mapAccess then mapAccess.Stop()end
  mapAccess=moduleFactories.mapAccess()
  if sceneAccess then sceneAccess.Stop()end
