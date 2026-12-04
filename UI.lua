@@ -6,9 +6,9 @@
 -- UI-00 Khởi chạy | UI-01 Registry | UI-02 Đọc/ghi config | UI-03 Tải rank
 -- UI-04 Runtime/auto-save/cleanup | UI-05 Mẫu native | UI-06 Hàm style
 -- UI-07 Khung/resize | UI-08 Logo | UI-09 Cuộn chung | UI-10 Thông tin
--- UI-11 Inventory đã bỏ | UI-12 Bố cục chức năng | UI-13 Hàm tạo nút
+-- UI-12 Bố cục chức năng | UI-13 Hàm tạo nút
 -- UI-14 Áp config lúc mở | UI-15 KHAI BÁO NÚT | UI-16 Khởi tạo có cleanup
--- UI-STATS-INFO1/INFO2/PETS: render ba vùng; UI-STATS-WORKER: cập nhật/dọn.
+-- UI-STATS-INFO1/INFO2: chỉ render; UI-STATS-WORKER: lịch cập nhật/dọn.
 -- Tìm lỗi: không lưu -> UI-02/UI-04; sai bố cục -> UI-06..UI-12;
 -- bấm không chạy -> UI-13 rồi RK-* trong rank2.lua; nền -> setting2.lua.
 -- ============================================================================
@@ -165,8 +165,8 @@ return function(window)
 end
 end)()
 
--- 2. CONFIG / MODULE / LIFECYCLE — phần ổn định, ít cần sửa.
 -- [UI-01] END REGISTRY
+-- 2. CONFIG / MODULE / LIFECYCLE — phần ổn định, ít cần sửa.
 -- ============================================================================
 -- [UI-02] CONFIG — đường dẫn, đọc JSON và ghi JSON; không chạy tính năng
 local http = game:GetService("HttpService")
@@ -204,7 +204,7 @@ local function writeConfig(values)
     return ok
 end
 -- [UI-03] LOAD MODULES — chỉ tải/biên dịch file, không kiểm marker/phiên bản.
--- Tải đủ hai module trước khi dừng phiên cũ hoặc khởi tạo chức năng mới.
+-- Tải đủ module/data trước khi dừng phiên cũ.
 local function loadModule(name,providedSource)
     local source=providedSource
     if source==nil then
@@ -644,7 +644,6 @@ scroll.Active = true
 scroll.ClipsDescendants = true
 scroll.Parent = panel
 
--- Hai vùng thông tin để thiết kế nội dung sau.
 -- [UI-10] INFORMATION — chỉ dựng nhãn; dữ liệu/tính toán nằm ở ST-INFO1/2.
 local informationLabels={}
 local informationBoxes={}
@@ -788,7 +787,6 @@ local function renderRankInfo(data)
     setText(rows[10],active and ("Priority: "..active.title.." | "..formatNumber(active.current).." / "..formatNumber(active.target))
         or (data.enabled and "Priority: Waiting for a suitable quest" or "Priority: Auto Rank off"))
 end
--- [UI-STATS-PETS] — thẻ theo key, chỉ sửa/chèn/xóa phần đã đổi.
 -- [UI-STATS-WORKER] — một worker hiển thị, hủy qua lifecycle UI khi đóng/reload.
 local function startStatistics()
     if statsJob then return end
