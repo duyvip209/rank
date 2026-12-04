@@ -548,6 +548,34 @@ local function clearFastFarmTargets(pets, assigned)
 end
 
 -- Gửi cả đội pet theo lô và ưu tiên giữ mục tiêu còn sống.
+-- [FARM-ASSIGN] Heap theo số pet đang đánh; hòa thì giữ thứ tự chest/máu/UID.
+-- Tái dùng targets làm heap, không tạo bảng cho từng pet.
+local function lighterTarget(a,b,counts)
+    local left,right=counts[a.uid]or 0,counts[b.uid]or 0
+    if left~=right then return left<right end
+    return a.assignmentOrder<b.assignmentOrder
+end
+local function siftTarget(heap,index,counts)
+    local size=#heap
+    while index*2<=size do
+        local child=index*2
+        if child<size and lighterTarget(heap[child+1],heap[child],counts)then child+=1 end
+        if not lighterTarget(heap[child],heap[index],counts)then break end
+        heap[index],heap[child]=heap[child],heap[index]
+        index=child
+    end
+end
+local function assignIdlePets(targets,idle,counts,assigned)
+    if #idle==0 then return end
+    for index,target in ipairs(targets)do target.assignmentOrder=index end
+    for index=math.floor(#targets/2),1,-1 do siftTarget(targets,index,counts)end
+    for _,id in ipairs(idle)do
+        local best=targets[1].uid
+        assigned[id]=best
+        counts[best]=(counts[best]or 0)+1
+        siftTarget(targets,1,counts)
+    end
+end
 local function fastFarmStep(state)
     local zone = map.IsInDottedBox() and map.GetCurrentZone() or nil
     local pets = playerPet.GetByPlayer(player) or {}
@@ -593,15 +621,7 @@ local function fastFarmStep(state)
         if a.health~=b.health then return a.health<b.health end
         return tostring(a.uid)<tostring(b.uid)
     end) end
-    for _, id in ipairs(idle) do
-        local best = targets[1].uid
-        for _, target in ipairs(targets) do
-            if (counts[target.uid] or 0) < (counts[best] or 0) then best = target.uid end
-            if not counts[best] then break end
-        end
-        assigned[id] = best
-        counts[best] = (counts[best] or 0) + 1
-    end
+    assignIdlePets(targets,idle,counts,assigned)
 
     if not next(assigned) then
         table.clear(state.assigned)
@@ -2474,6 +2494,7 @@ local nativeVisuals
 local deepStarted=false
 local deepConnections,deepTimers={},{}
 local disabledGuiScripts={}
+local disabledBackgroundScripts={}
 local scheduleDeepReconcile
 local nativeVariables
 local nativeOrb
@@ -3108,6 +3129,10 @@ local cosmeticCallbackSources = {
     ["Scripts.GUIs.Bottom Buttons"]={[404]=true},
     ["Scripts.GUIs.Achievements"]={[409]=true},
     ["Scripts.Game.CustomEggs Frontend"]={[268]=true,[318]=true},
+    -- Hotbar Farming: dirty UI/drag gradient; worker riêng được dừng ở dưới.
+    ["Scripts.Game.Farming.Farm Hotbar & Inventory"]={[435]=true,[444]=true},
+    -- Native v652: dựng lại icon khi kho đổi và hiệu ứng drag; không nhận vật phẩm.
+    ["Scripts.Game.Hotbar (Main Game)"]={[601]=true},
     -- Dòng khai báo callback native v1216; khác phiên bản thì bỏ qua thay vì đoán.
     ["Scripts.Game.Lighting Manager"]={[78]=true},
     ["Scripts.Game.Machine Animations.Gold Machine Anim"]={[43]=true},
@@ -3166,6 +3191,9 @@ local function stopDeepOptimize()
     for script in pairs(disabledGuiScripts)do applyProperties(script,{})end
     table.clear(disabledGuiScripts)
     deepMetrics.disabledGuiScripts=0
+    for script in pairs(disabledBackgroundScripts)do applyProperties(script,{})end
+    table.clear(disabledBackgroundScripts)
+    deepMetrics.disabledBackgroundScripts=0
     deepMetrics.nativePotato=false
 end
 local function startDeepOptimize()
@@ -3195,6 +3223,24 @@ local function startDeepOptimize()
         -- A single initial pass; Game/Core scripts, Save, Network and hatch frontend stay alive.
         for _,script in ipairs(guiScripts:GetDescendants())do disableGuiScript(script)end
         connect(guiScripts.DescendantAdded,disableGuiScript)
+    end
+    -- [OPT-BACKGROUND-SCRIPTS] Mã đã đọc: UI hotbar Farming có while task.wait().
+    -- Rank dùng Save/remote, không dùng UI này. Không mở rộng theo tên gần giống.
+    local gameScripts=scripts and scripts:FindFirstChild("Game")
+    local function disableBackgroundScript(script)
+        local parent=script.Parent
+        if script:IsA("LocalScript")and script.Name=="Farm Hotbar & Inventory"
+            and parent and parent.Name=="Farming"and parent.Parent==gameScripts
+            and not disabledBackgroundScripts[script]then
+            disabledBackgroundScripts[script]=true
+            applyProperties(script,{Disabled=true})
+            deepMetrics.disabledBackgroundScripts=(deepMetrics.disabledBackgroundScripts or 0)+1
+        end
+    end
+    if gameScripts then
+        local farming=gameScripts:FindFirstChild("Farming")
+        if farming then for _,script in ipairs(farming:GetChildren())do disableBackgroundScript(script)end end
+        connect(gameScripts.DescendantAdded,disableBackgroundScript)
     end
     local playerConnections={}
     local function preparePlayer(player)
