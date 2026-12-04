@@ -1915,6 +1915,282 @@ moduleFactories.sceneArchive=function()
 end
 
 -- ==================== OPTIMIZE ====================
+-- ==================== OPT-FX: CHẶN HIỆU ỨNG TẠI NGUỒN ====================
+-- Không tắt handler cập nhật máu/nhận pet/nhận thưởng; chỉ bọc hàm đã đọc source.
+moduleFactories.rankVisuals=function(isOn,metrics)
+    local environment=getgenv()
+    local previous=environment.DuyDuyRankNativeVisuals
+    if type(previous)=="table"and type(previous.Stop)=="function"then previous.Stop()end
+    local client=game:GetService("ReplicatedStorage").Library.Client
+    local bindings,suspended={},{}
+    local active=true
+    local api={}
+    local function on()return active and isOn()end
+    -- [OPT-FX-01] Binding có chủ sở hữu; Stop không đè thay đổi của script khác.
+    local function bind(environment,name,make)
+        local original=environment and environment[name]
+        if type(original)~="function"then return false end
+        local replacement=make(original)
+        if type(replacement)~="function"then return false end
+        local ok=pcall(function()environment[name]=replacement end)
+        if ok and environment[name]==replacement then
+            bindings[#bindings+1]={environment=environment,name=name,original=original,replacement=replacement}
+            return true
+        end
+        return false
+    end
+    local function skip(key)
+        return function(original)return function(...)
+            if on()then metrics[key]=(metrics[key]or 0)+1;return end
+            return original(...)
+        end end
+    end
+    -- [OPT-FX-02] Hit: giữ nguyên event native, bỏ co/giãn model, Tween và tiếng hit.
+    local function hitEvent(fn)
+        if not debug or type(debug.getupvalues)~="function"then return end
+        local ok,values=pcall(debug.getupvalues,fn)
+        if not ok then return end
+        local found
+        for _,value in pairs(values)do
+            if type(value)=="table"then
+                local valid,yes=pcall(function()
+                    return type(value.FireAsync)=="function"and type(value.Connect)=="function"
+                end)
+                if valid and yes then if found then return end;found=value end
+            end
+        end
+        return found
+    end
+    local ok,frontend=pcall(function()return require(client.BreakableFrontend)end)
+    if ok and type(getfenv)=="function"then
+        local got,environment=pcall(getfenv,frontend.Get)
+        if got and type(environment)=="table"then
+            local silentCallers={}
+            for _,name in ipairs({"playHitAnimation","bonusAnimation","updateBreakable","createBreakable","destroyBreakable"})do
+                if type(environment[name])=="function"then silentCallers[environment[name]]=true end
+            end
+            -- These native call sites discard Audio.Play's return value; other callers keep it.
+            if debug and type(debug.info)=="function"then
+                local audioOK,audio=pcall(function()return require(client.Parent.Audio)end)
+                if audioOK then bind(audio,"Play",function(original)return function(...)
+                    if on()and silentCallers[debug.info(2,"f")]then
+                        metrics.skippedBreakableSounds=(metrics.skippedBreakableSounds or 0)+1
+                        return
+                    end
+                    return original(...)
+                end end)end
+            end
+            bind(environment,"AutoTapEffect",skip("skippedTapFX"))
+            bind(environment,"bonusAnimation",skip("skippedBonusFX"))
+            bind(environment,"playHitAnimation",function(original)
+                local event=hitEvent(original)
+                if not event then return end
+                return function(record,...)
+                    if not on()then return original(record,...)end
+                    metrics.skippedHitFX=(metrics.skippedHitFX or 0)+1
+                    event:FireAsync(record)
+                end
+            end)
+        end
+    end
+    -- [OPT-FX-03] Coin Jar: không sinh xu vật lý/Sound/delayed physics.
+    -- CalculateCoins/Explode/Data listener vẫn native để claim đúng điều kiện server.
+    if type(getconnections)=="function"and type(getfenv)=="function"then
+        local found,items=pcall(function()
+            return getconnections(require(client.Network).Fired("Random Events: Coin Jar Data"))
+        end)
+        if found then for _,connection in ipairs(items)do
+            if type(connection.Function)=="function"then
+                local got,environment=pcall(getfenv,connection.Function)
+                if got and type(environment)=="table"and type(environment.SpawnCoin)=="function"
+                    and type(environment.CalculateCoins)=="function"and type(environment.Explode)=="function"then
+                    bind(environment,"SpawnCoin",function(original)return function(context,...)
+                        if not on()then return original(context,...)end
+                        context.CoinSpawnQueue=0
+                        metrics.skippedJarCoins=(metrics.skippedJarCoins or 0)+1
+                    end end)
+                    bind(environment,"SetupCoinUpdateEvent",function(original)return function(context,...)
+                        if not on()then return original(context,...)end
+                        if context.CoinUpdateEvent then
+                            context.CoinUpdateEvent:Disconnect();context.CoinUpdateEvent=nil
+                        end
+                        context.CoinSpawnQueue=0
+                        metrics.skippedJarTickers=(metrics.skippedJarTickers or 0)+1
+                    end end)
+                    break
+                end
+            end
+        end end
+    end
+    -- [OPT-FX-04] Disable callbacks đã đăng ký; Disabled LocalScript chưa đủ.
+    local player=game:GetService("Players").LocalPlayer
+    local prefix="Players."..player.Name..".PlayerScripts."
+    local allowed={
+        ["Scripts.Game.EventUpgrades Frontend"]={[272]=true},
+        ["Scripts.Game.Upgrades Frontend 2"]={[252]=true},
+        ["Scripts.Game.Random Events.Coin Jar"]={[115]=true},
+    }
+    function api.RefreshCallbacks()
+        if not on()or type(getconnections)~="function"or not debug or type(debug.info)~="function"then return end
+        local run=game:GetService("RunService")
+        for _,signal in ipairs({run.Heartbeat,run.RenderStepped,run.Stepped})do
+            local ok,connections=pcall(getconnections,signal)
+            if ok then for _,connection in ipairs(connections)do
+                local fn=connection.Function
+                if connection.Enabled==true and type(fn)=="function"and not suspended[connection]then
+                    local got,source,line=pcall(function()return debug.info(fn,"s"),debug.info(fn,"l")end)
+                    if got and type(source)=="string"then
+                        source=source:gsub("^[@=]","")
+                        local suffix=source:sub(1,#prefix)==prefix and source:sub(#prefix+1)
+                        local isGui=suffix and suffix:sub(1,13)=="Scripts.GUIs."
+                        local lines=suffix and allowed[suffix]
+                        if isGui or(lines and lines[line])then
+                            local disabled=pcall(function()connection:Disable()end)
+                            if disabled then
+                                suspended[connection]=true
+                                metrics.extraSuspended=(metrics.extraSuspended or 0)+1
+                            end
+                        end
+                    end
+                end
+            end end
+        end
+    end
+    -- [OPT-FX-05] Cleanup trả đúng hàm/listener do khối này sở hữu.
+    function api.Stop()
+        if not active then return end
+        active=false
+        for i=#bindings,1,-1 do
+            local record=bindings[i]
+            if record.environment[record.name]==record.replacement then
+                pcall(function()record.environment[record.name]=record.original end)
+            end
+            bindings[i]=nil
+        end
+        for connection in pairs(suspended)do
+            if connection.Connected~=false then pcall(function()connection:Enable()end)end
+            suspended[connection]=nil
+        end
+        metrics.extraSuspended=0
+        if environment.DuyDuyRankNativeVisuals==api then environment.DuyDuyRankNativeVisuals=nil end
+    end
+    metrics.fxBindings=#bindings
+    api.RefreshCallbacks()
+    environment.DuyDuyRankNativeVisuals=api
+    return api
+end
+-- ==================== OPT-FX END ====================
+
+-- ==================== OPT-CORE: GUI ROBLOX / QUYỀN / RETRY GIỚI HẠN ====================
+moduleFactories.coreCleaner=function(metrics,protected)
+    local environment=getgenv()
+    local previous=environment.DuyDuyRankCoreCleaner
+    if type(previous)=="table"and type(previous.Stop)=="function"then previous.Stop()end
+    local running=true
+    local core,connection,worker
+    local queue,pending,timers={},{},{}
+    local attempts=setmetatable({}, {__mode="k"})
+    metrics.status="starting";metrics.remaining=nil
+    -- [OPT-CORE-01] Đọc/xóa trong scope executor; luôn trả identity cũ, không yield ở đây.
+    local function privileged(fn)
+        local getter=getthreadidentity or get_thread_identity or getidentity
+        local setter=setthreadidentity or set_thread_identity or setidentity
+        local old
+        if type(getter)=="function"and type(setter)=="function"then
+            local ok,value=pcall(getter)
+            if ok then old=value;pcall(setter,8)end
+        end
+        local result=table.pack(pcall(fn))
+        if old~=nil then pcall(setter,old)end
+        return table.unpack(result,1,result.n)
+    end
+    local function later(delay,fn)
+        local handle
+        handle=task.delay(delay,function()timers[handle]=nil;if running then fn()end end)
+        timers[handle]=true
+    end
+    local enqueue
+    -- [OPT-CORE-02] Một hàng đợi root, không quét descendants hoặc chạy mỗi frame.
+    local function process()
+        if worker then return end
+        worker=task.defer(function()
+            while running and #queue>0 do
+                local root=table.remove(queue);pending[root]=nil
+                local ok,removed=privileged(function()
+                    if root==protected or root.Parent~=core then return false end
+                    root:Destroy()
+                    return root.Parent~=core
+                end)
+                if ok and removed then
+                    metrics.destroyed=(metrics.destroyed or 0)+1
+                elseif not ok or removed==false then
+                    local still,attached=privileged(function()return root~=protected and root.Parent==core end)
+                    if still and attached then
+                        metrics.failed=(metrics.failed or 0)+1
+                        metrics.lastError=not ok and tostring(removed)or "Destroy did not remove root"
+                        if (attempts[root]or 0)<3 then later(.4,function()enqueue(root)end)end
+                    end
+                end
+                if #queue>0 then task.wait()end
+            end
+            worker=nil
+        end)
+    end
+    enqueue=function(root)
+        if not running or root==protected or pending[root]or(attempts[root]or 0)>=3 then return end
+        attempts[root]=(attempts[root]or 0)+1
+        pending[root]=true;queue[#queue+1]=root;process()
+    end
+    -- [OPT-CORE-03] Acquire sau startup, kiểm chứng kết quả; lỗi không giả thành đã xóa.
+    local function check()
+        if not running then return end
+        metrics.checks=(metrics.checks or 0)+1
+        local ok,children=privileged(function()
+            core=core or game:GetService("CoreGui")
+            assert(core,"CoreGui is not available in this execution context")
+            return core:GetChildren()
+        end)
+        if not ok then
+            metrics.status="unavailable";metrics.lastError=tostring(children);return
+        end
+        if not connection then
+            local hooked,value=privileged(function()
+                return core.ChildAdded:Connect(function(root)
+                    -- Avoid removing a root while the engine is still parenting it.
+                    later(.05,function()enqueue(root)end)
+                end)
+            end)
+            if hooked then connection=value else metrics.lastError=tostring(value)end
+        end
+        local remaining=0
+        for _,root in ipairs(children)do
+            if root~=protected then remaining+=1;enqueue(root)end
+        end
+        metrics.remaining=remaining
+        metrics.status=remaining==0 and "empty"or "processing"
+    end
+    -- Bounded startup verification, then only ChildAdded remains.
+    later(0,check);later(.8,check);later(2,check);later(5,check)
+    local api={Stop=function()
+        if not running then return end
+        running=false
+        if connection then connection:Disconnect();connection=nil end
+        if worker then pcall(task.cancel,worker);worker=nil end
+        for timer in pairs(timers)do pcall(task.cancel,timer)end
+        table.clear(timers);table.clear(queue);table.clear(pending)
+        metrics.status="stopped"
+    end}
+    local stop=api.Stop
+    api.Stop=function()
+        stop()
+        if environment.DuyDuyRankCoreCleaner==api then environment.DuyDuyRankCoreCleaner=nil end
+    end
+    environment.DuyDuyRankCoreCleaner=api
+    return api
+end
+-- ==================== OPT-CORE END ====================
+
+-- [OPT-MAIN] Session → phân loại/thuộc tính → cất cảnh → FX/callback → queue → lifecycle.
 moduleFactories.optimize=function()
 local features = {}
 local lighting = game:GetService("Lighting")
@@ -1936,6 +2212,7 @@ local first, last = 1, 0
 local processing = false
 local syncItemPopups
 local deepJob
+local nativeVisuals
 local deepStarted=false
 local deepConnections,deepTimers={},{}
 local disabledGuiScripts={}
@@ -2611,6 +2888,7 @@ local function suspendCosmeticCallbacks()
 end
 local function stopDeepOptimize()
     deepStarted=false
+    if nativeVisuals then nativeVisuals.Stop();nativeVisuals=nil end
     if deepJob then pcall(task.cancel,deepJob);deepJob=nil end
     for _,connection in ipairs(deepConnections)do connection:Disconnect()end
     table.clear(deepConnections)
@@ -2634,6 +2912,7 @@ end
 local function startDeepOptimize()
     if deepStarted then return end
     deepStarted=true
+    nativeVisuals=moduleFactories.rankVisuals(function()return controller.active and states.super end,deepMetrics)
     if sceneInstancing.InstanceGlobalEnter then
         sceneEnterConnection=sceneInstancing.InstanceGlobalEnter:Connect(function()restoreGeometry(true)end)
     end
@@ -2772,7 +3051,10 @@ local function startDeepOptimize()
     local timer
     timer=task.delay(3,function()
         deepTimers[timer]=nil
-        if deepStarted and states.super then suspendCosmeticCallbacks()end
+        if deepStarted and states.super then
+            suspendCosmeticCallbacks()
+            if nativeVisuals then nativeVisuals.RefreshCallbacks()end
+        end
     end)
     deepTimers[timer]=true
     scheduleDeepReconcile()
@@ -3372,41 +3654,15 @@ local hidden=setmetatable({},{__mode="k"})
 local uiConnections={}
 local uiAddedConnection
 local protectedGui
--- [RANK-CORE-UI] Destructive only while Super is enabled; rejoin rebuilds Roblox UI.
-local coreCleanupJob,coreAddedConnection
-local coreAttempted=setmetatable({}, {__mode="k"})
-local coreCleanupMetrics={destroyed=0,failed=0}
+-- [RANK-CORE-UI] Destructive; rejoin rebuilds native menus after Super.
+local coreCleaner
+local coreCleanupMetrics={destroyed=0,failed=0,status="idle"}
 local function stopCoreCleanup()
-    if coreAddedConnection then coreAddedConnection:Disconnect();coreAddedConnection=nil end
-    if coreCleanupJob then pcall(task.cancel,coreCleanupJob);coreCleanupJob=nil end
+    if coreCleaner then coreCleaner.Stop();coreCleaner=nil end
 end
 local function destroyCoreUI()
     stopCoreCleanup()
-    local ok,core=pcall(game.GetService,game,"CoreGui")
-    if not ok or not core then return end
-    local queue,pending={},false
-    local function enqueue(root)
-        if coreAttempted[root]then return end
-        coreAttempted[root]=true
-        queue[#queue+1]=root
-        if pending then return end
-        pending=true
-        coreCleanupJob=task.defer(function()
-            while #queue>0 do
-                local root=table.remove(queue)
-                local ok,removed=pcall(function()if root.Parent==core then root:Destroy();return true end end)
-                if ok and removed then coreCleanupMetrics.destroyed+=1
-                elseif not ok then coreCleanupMetrics.failed+=1 end
-                -- Yield between whole roots, never loop over every descendant.
-                if #queue>0 then task.wait()end
-            end
-            pending=false;coreCleanupJob=nil
-        end)
-    end
-    local hooked,connection=pcall(function()return core.ChildAdded:Connect(enqueue)end)
-    if hooked then coreAddedConnection=connection end
-    local listed,children=pcall(function()return core:GetChildren()end)
-    if listed then for _,root in ipairs(children)do enqueue(root)end end
+    coreCleaner=moduleFactories.coreCleaner(coreCleanupMetrics,protectedGui)
 end
 function api.ReadOptimizeDiagnostics()
  local controller=getgenv().DuyDuyRankOptimize
