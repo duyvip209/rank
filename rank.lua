@@ -339,7 +339,8 @@ features.RankAutoQuest = {
                         activeQuest = quest
                         runQuest(quest, action)
                         activeQuest = nil
-                        task.wait(1)
+                        -- Nhiệm vụ trước đã kết thúc: nhường nhịp ngắn rồi chọn quest mới.
+                        task.wait(0.2)
                     else
                         if shouldWaitAtArea then goToPosition(waitPosition) end
                         task.wait(1)
@@ -995,7 +996,7 @@ features.AutoRank={managesBackground=true,duy=function(on,shared)
     end
    end)
    if not ok then warn("[Duy Duy / Rank] "..tostring(problem)) end
-   task.wait(2)
+   task.wait(0.5)
   end
  end)
 end}
